@@ -69,7 +69,7 @@ beforeEach(() => {
     }
     if (path.includes('/graphdata')) return mockResponse(200, graphBody);
     if (path.includes('/ddic/ddl/sources/') && path.includes('?version=active') && !path.includes('/source/main')) {
-      const name = new URL(path).pathname.split('/').at(-1)?.toUpperCase();
+      const name = decodeURIComponent(new URL(path).pathname.split('/').at(-1)!).toUpperCase();
       return mockResponse(
         200,
         `<ddl:ddlSource xmlns:ddl="http://www.sap.com/adt/ddic/ddlsources" xmlns:adtcore="http://www.sap.com/adt/core" xmlns:atom="http://www.w3.org/2005/Atom" adtcore:name="${name}" adtcore:type="DDLS/DF" adtcore:version="active">${activeDdlMetadataLink}</ddl:ddlSource>`,
@@ -562,6 +562,98 @@ describe.each([
       expect(appPosts()).toHaveLength(0);
     });
   }
+});
+
+describe('entry-level CDS access control through the real client', () => {
+  // Live 816 lists every access-controlled DDLS of the graph in one tree under the root. SAP applies
+  // only the entry entity's access control (ABENCDS_ACCESS_CONTROL), so only that entry refuses.
+  const live = fixture('cds-dependency-graph-816-view-entity');
+  const treeStart = live.indexOf('<abapsource:elementInfo adtcore:name="RELATED_OBJECTS_TREE">');
+  const entryStart = live.indexOf(
+    '<abapsource:elementInfo adtcore:uri="/sap/bc/adt/ddic/ddl/sources/z_ve_interface"',
+    treeStart,
+  );
+  const entry = live.slice(
+    entryStart,
+    live.indexOf('<abapsource:elementInfo', live.indexOf('/acm/dcl/sources/z_ve_interface')),
+  );
+  const withDcl = (xml: string, ddls: string[]) => {
+    const tree = `${live.slice(treeStart, entryStart)}${ddls.map((name) => entry.replace(/z_ve_interface/gi, name)).join('')}</abapsource:elementInfo>`;
+    const end = xml.lastIndexOf('</abapsource:elementInfo>');
+    return `${xml.slice(0, end)}${tree}${xml.slice(end)}`;
+  };
+  const namespaced = fixture('cds-dependency-graph-758-projection')
+    .replace(/(?<!sources\/)demo_managed_root_(proj|was)/gi, (name) => `/ARC/${name.toUpperCase()}`)
+    .replace(/sources\/demo_managed_root_(proj|was)/g, 'sources/%2farc%2fdemo_managed_root_$1');
+  const shapes = [
+    [
+      'DEMO_MANAGED_ROOT_PROJ',
+      fixture('cds-dependency-graph-758-projection'),
+      ['demo_managed_root_was'],
+      'DEMO_TAB_ROOT_3',
+    ],
+    [
+      'ZARC1_SET_DEMO',
+      fixture('cds-dependency-graph-758-union-nested-view'),
+      ['demo_cds_intersect', 'demo_cds_spfli_entity'],
+      'SFLIGHT',
+    ],
+    ['/ARC/DEMO_MANAGED_ROOT_PROJ', namespaced, ['%2farc%2fdemo_managed_root_was'], 'DEMO_TAB_ROOT_3'],
+  ] as const;
+
+  function dclClient(root: string, graphXml: string, blocked: string[]) {
+    const c = client(blocked);
+    vi.spyOn(c, 'searchObject').mockResolvedValue([
+      {
+        objectName: root,
+        objectType: 'STOB/DO',
+        uri: `/sap/bc/adt/ddic/ddl/sources/${encodeURIComponent(root.toLowerCase())}/source/main#name=${root}`,
+        packageName: '$TMP',
+        description: '',
+      },
+    ]);
+    catalogBody = replacement;
+    const fallback = mockFetch.getMockImplementation()!;
+    mockFetch.mockImplementation(async (url: string, opts: RequestInit) => {
+      const path = String(url);
+      if (path.includes('/graphdata')) return mockResponse(200, graphXml);
+      if (!path.includes('/source/main')) return fallback(url, opts);
+      const name = decodeURIComponent(new URL(path).pathname.split('/').at(-3)!).toUpperCase();
+      return mockResponse(200, `define view entity ${name} as select from SPFLI { key carrid }`);
+    });
+    return c;
+  }
+
+  it.each(shapes)('allows %s when only nested views carry an access control', async (root, xml, nested) => {
+    await expect(
+      dclClient(root, withDcl(xml, [...nested]), ['USR02']).runQuery(`SELECT * FROM ${root}`, 1),
+    ).resolves.toBeDefined();
+    expect(appPosts()).toHaveLength(1);
+    expect(appPosts()[0]?.[1].body).toBe(`SELECT * FROM ${root}`);
+  });
+
+  it.each(shapes)('refuses %s when the entry entity carries an access control', async (root, xml, nested) => {
+    const own = encodeURIComponent(root.toLowerCase());
+    const c = dclClient(root, withDcl(xml, [...nested, own]), ['USR02']);
+    await expect(c.runQuery(`SELECT * FROM ${root}`, 1)).rejects.toMatchObject({
+      code: 'DATA_LINEAGE_UNRESOLVED',
+      reason: expect.stringContaining('access-control predicate lineage of the entry entity'),
+    });
+    await expect(c.getTableContents(root, 1)).rejects.toMatchObject({ code: 'DATA_LINEAGE_UNRESOLVED' });
+    expect(posts()).toHaveLength(0);
+  });
+
+  it.each(shapes)(
+    'still denies a blocked table below a nested access control in %s',
+    async (root, xml, nested, table) => {
+      const c = dclClient(root, withDcl(xml, [...nested]), [table]);
+      await expect(c.runQuery(`SELECT * FROM ${root}`, 1)).rejects.toMatchObject({
+        code: 'DATA_SOURCE_BLOCKED',
+        matchedSource: table,
+      });
+      expect(posts()).toHaveLength(0);
+    },
+  );
 });
 
 it.each([

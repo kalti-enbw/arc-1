@@ -79,7 +79,7 @@ describe('parseCdsDependencyGraph', () => {
     expect(graph.aliases).toEqual(expect.arrayContaining(['I_BUSINESSPARTNER', 'IBUSINESSPARTNER']));
     expect(graph.children.map((node) => node.name)).toEqual(['BUT000']);
     expect(graph.children[0]?.kind).toBe('TABLE');
-    // The guard uses this flag to refuse unproven access-control dependencies.
+    // The root carries its own access control here; the guard refuses an access-controlled root.
     expect(graph.accessControlled).toBe(true);
     expect(graph.children[0]?.accessControlled).toBe(false);
   });
