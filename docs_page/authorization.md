@@ -139,7 +139,8 @@ With an active list, one logical request is decided exactly once:
 - every repository/entity/database alias of every node is compared against the list;
 - each CDS node needs active DDLS metadata and a complete source response declaring the entity named
   in the dependency graph. ARC-1 denies the request if this proof is missing, a function has unproven
-  data dependencies, or the view has an extension or a DCL access-control branch;
+  data dependencies, or the view has an extension; an access control refuses only on the entry
+  entity the request reads directly;
 - IN-list chunking does **not** re-decide: the union of all chunks is authorized once and the
   already-authorized statements are then executed.
 
@@ -189,8 +190,9 @@ While the list is active, these are refused rather than guessed at:
 - CDS association and column paths;
 - `SELECT SINGLE`, caller-supplied `INTO`/`APPENDING`, multiple statements, DML;
 - CDS table functions — live SAP does not expose their AMDP `USING` lineage in the graph;
-- CDS views with access-control predicates — DCL conditions can read association targets and aspect
-  sources that the SQL dependency graph omits ([COMPAT-27](roadmap.md#compat-27));
+- CDS views whose entry entity has an access control — DCL conditions can read association targets
+  and aspect sources that the SQL dependency graph omits ([COMPAT-27](roadmap.md#compat-27)). SAP does
+  not evaluate the access controls of nested views, so those no longer refuse the request;
 - CDS views with active view extensions — the SQL graph does not prove all extension sources
   ([COMPAT-28](roadmap.md#compat-28));
 - SQL and CDS functions with known or unproven implicit data dependencies, including
@@ -269,12 +271,13 @@ Out of scope in v1: generic extension `ctx.http.get()` calls are **not** governe
 plugin can read a blocked source. Object source, dumps and traces are likewise outside the boundary.
 Do not enable untrusted plugins if you need this to be a complete data boundary.
 
-This does not replace CDS DCL. Views with a DCL branch are refused while the list is active because
-their predicate sources are not proven by this policy. SAP evaluates access control at the entity
-used as the SQL entry point, not inherited from wrapped entities. The blocklist also does not
-remediate **SAP Note 3772411**: a default-off feature fixes nothing, and `SAP_ALLOW_WRITES=false` does
-not neutralize a database-side mutation reached through a vulnerable SQL Console host expression.
-Patch or apply SAP's workaround independently.
+This does not replace CDS DCL. SAP evaluates access control at the entity used as the SQL entry
+point, not inherited from wrapped entities. A view whose entry entity has an access control is
+refused while the list is active because its predicate sources are not proven by this policy; an
+access control on a nested view is not evaluated by SAP and does not refuse the request. The
+blocklist also does not remediate **SAP Note 3772411**: a default-off feature fixes nothing, and
+`SAP_ALLOW_WRITES=false` does not neutralize a database-side mutation reached through a vulnerable
+SQL Console host expression. Patch or apply SAP's workaround independently.
 
 The SAP dependency graph can omit implicit customizing-table reads. Direct SQL permits only a
 reviewed subset of table-independent scalar functions; active CDS sources are screened for the
