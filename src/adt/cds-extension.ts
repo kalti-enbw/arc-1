@@ -1,14 +1,16 @@
 /**
- * Proof inputs for a CDS view that carries classic extend views.
+ * Proof inputs for a CDS view that carries classic extend views or view entity extensions.
  *
  * SAP advertises an extension only as one `extendedView` link on the base view. The SQL dependency
  * graph of the base already holds the sources that extension fields join, but not the helper tables of
  * the view generation, and not an association an extension declares and only exposes. The extensions
- * are therefore enumerated from the active repository tables (a classic extend view has its own append
- * SQL view, the base SQL view names each of them in one `.APPEND` row of DD27S) and their sources are
- * read from DD26S of the generated SQL view. The caller proves every source that the graph does not
- * name, and every extension text must stay inside a strict grammar: annotations, one `extend view`
- * statement, associations, and a list of plain, path and cast elements.
+ * are therefore enumerated from the active repository tables. A classic extend view has its own append
+ * SQL view, the base SQL view names each of them in one `.APPEND` row of DD27S, and the sources are
+ * read from DD26S of the generated SQL view. A view entity has no SQL view; its sources, including the
+ * joins that path fields of its extensions add, are read from the CDS catalog (DDCDS_FROMCLAUSE). The
+ * caller proves every source that the graph does not name, and every extension text must stay inside a
+ * strict grammar: annotations, one `extend view` or `extend view entity` statement, associations, and a
+ * list of plain, path and cast elements.
  *
  * Associations an extension only exposes are deliberately not checked. A target is reachable only
  * through a CDS path expression, and the SQL analyzer refuses every one of them while the blocklist is
@@ -33,17 +35,50 @@ export const MAX_EXTENSION_ROWS = 64;
 
 const refuse = (message: string) => new CdsExtensionError(message);
 
-export interface ClassicExtensions {
-  /** DDLS names of the extend views, 1 to 64. */
+/** `E`: classic extend views of a CDS view with an SQL view. `X`: extensions of a view entity. */
+export type ExtensionKind = 'E' | 'X';
+
+export interface ViewExtensions {
+  kind: ExtensionKind;
+  /** DDLS names of the extensions, 1 to 64. */
   extensions: string[];
-  /** Every source (table, view or entity SQL name) of the generated SQL view of the base, 1 to 64. */
+  /** Every source of the base, 1 to 64: of its generated SQL view (`E`) or of its CDS entity (`X`). */
   sources: string[];
 }
 
 const name = (row: Record<string, string>, column: string): string => canonicalDataSourceName(row[column] ?? '');
 
-/** Enumerate the extend views and the generated-view sources of a base DDLS from the active catalog. */
-export async function readClassicExtensions(read: AccessControlRowReader, base: string): Promise<ClassicExtensions> {
+/** Enumerate the extensions and the sources of a base DDLS from the active catalog. */
+export async function readExtensions(read: AccessControlRowReader, base: string): Promise<ViewExtensions> {
+  const rows = await select(
+    read,
+    'DDDDLSRC',
+    ['DDLNAME', 'SOURCE_TYPE'],
+    [
+      { field: 'PARENTNAME', op: '=', value: base },
+      { field: 'AS4LOCAL', op: '=', value: 'A' },
+    ],
+    MAX_EXTENSION_ROWS,
+  );
+  if (rows.length === 0) throw refuse(`${base} has no extend view in the catalog`);
+  const kind = (rows[0]!.SOURCE_TYPE ?? '').trim();
+  if (kind !== 'E' && kind !== 'X') {
+    throw refuse(`extension ${name(rows[0]!, 'DDLNAME')} is neither a classic extend view nor a view entity extension`);
+  }
+  const other = rows.find((row) => (row.SOURCE_TYPE ?? '').trim() !== kind);
+  if (other) throw refuse(`extension ${name(other, 'DDLNAME')} is of another kind than ${name(rows[0]!, 'DDLNAME')}`);
+  const extensions = rows.map((row) => name(row, 'DDLNAME'));
+  const sources =
+    kind === 'E' ? await readGeneratedViewSources(read, base, rows.length) : await readEntitySources(read, base);
+  return { kind, extensions, sources };
+}
+
+/** The sources of the generated SQL view of a classic CDS view, after its append views match the extensions. */
+async function readGeneratedViewSources(
+  read: AccessControlRowReader,
+  base: string,
+  extensions: number,
+): Promise<string[]> {
   const views = await select(
     read,
     'DDLDEPENDENCY',
@@ -58,20 +93,6 @@ export async function readClassicExtensions(read: AccessControlRowReader, base: 
   if (views.length !== 1) throw refuse(`${base} has ${views.length} active SQL views instead of one`);
   const sqlView = name(views[0]!, 'OBJECTNAME');
 
-  const rows = await select(
-    read,
-    'DDDDLSRC',
-    ['DDLNAME', 'SOURCE_TYPE'],
-    [
-      { field: 'PARENTNAME', op: '=', value: base },
-      { field: 'AS4LOCAL', op: '=', value: 'A' },
-    ],
-    MAX_EXTENSION_ROWS,
-  );
-  if (rows.length === 0) throw refuse(`${base} has no extend view in the catalog`);
-  const other = rows.find((row) => (row.SOURCE_TYPE ?? '').trim() !== 'E');
-  if (other) throw refuse(`extension ${name(other, 'DDLNAME')} is not a classic extend view`);
-
   const appends = await select(
     read,
     'DD27S',
@@ -83,8 +104,8 @@ export async function readClassicExtensions(read: AccessControlRowReader, base: 
     ],
     MAX_EXTENSION_ROWS,
   );
-  if (appends.length !== rows.length) {
-    throw refuse(`${base} lists ${rows.length} extend views but its SQL view has ${appends.length} append views`);
+  if (appends.length !== extensions) {
+    throw refuse(`${base} lists ${extensions} extend views but its SQL view has ${appends.length} append views`);
   }
 
   const sources = await select(
@@ -98,10 +119,42 @@ export async function readClassicExtensions(read: AccessControlRowReader, base: 
     MAX_EXTENSION_ROWS,
   );
   if (sources.length === 0) throw refuse(`the SQL view of ${base} has no sources`);
-  return {
-    extensions: rows.map((row) => name(row, 'DDLNAME')),
-    sources: [...new Set(sources.map((row) => name(row, 'TABNAME')))],
-  };
+  return [...new Set(sources.map((row) => name(row, 'TABNAME')))];
+}
+
+/**
+ * The sources of a view entity from the CDS catalog. A view entity owns exactly one dependency row, its
+ * CDS entity, and no SQL view. DDCDS_FROMCLAUSE lists every data source of that entity, including the
+ * joins that path fields add; a parameterized source repeats once per parameter.
+ */
+async function readEntitySources(read: AccessControlRowReader, base: string): Promise<string[]> {
+  const dependencies = await select(
+    read,
+    'DDLDEPENDENCY',
+    ['OBJECTNAME', 'OBJECTTYPE'],
+    [
+      { field: 'DDLNAME', op: '=', value: base },
+      { field: 'STATE', op: '=', value: 'A' },
+    ],
+    1,
+  );
+  if (dependencies.length !== 1 || (dependencies[0]!.OBJECTTYPE ?? '').trim() !== 'STOB') {
+    throw refuse(`${base} is not a view entity with one active CDS entity`);
+  }
+  const entity = name(dependencies[0]!, 'OBJECTNAME');
+
+  const sources = await select(
+    read,
+    'DDCDS_FROMCLAUSE',
+    ['BASE_OBJ_NAME'],
+    [
+      { field: 'ENTITY_NAME', op: '=', value: entity },
+      { field: 'AS4LOCAL', op: '=', value: 'A' },
+    ],
+    MAX_EXTENSION_ROWS,
+  );
+  if (sources.length === 0) throw refuse(`the CDS entity of ${base} has no sources`);
+  return [...new Set(sources.map((row) => name(row, 'BASE_OBJ_NAME')))];
 }
 
 /**
@@ -134,7 +187,10 @@ export function skipAnnotations(text: string, offset: number): number | null {
 }
 
 const NAME = '[A-Za-z_/][A-Za-z0-9_/]*';
-const HEAD = /\s*extend\s+view\s+([A-Za-z0-9_/$]+)\s+with\s+[A-Za-z0-9_/$]+\s*/iy;
+const HEAD: Record<ExtensionKind, RegExp> = {
+  E: /\s*extend\s+view\s+([A-Za-z0-9_/$]+)\s+with\s+[A-Za-z0-9_/$]+\s*/iy,
+  X: /\s*extend\s+view\s+entity\s+([A-Za-z0-9_/$]+)\s+with\s*/iy,
+};
 const ASSOCIATION = new RegExp(
   `\\s*association\\s*(?:\\[[^\\]]*\\])?\\s*to\\s+[A-Za-z0-9_/$]+\\s+as\\s+${NAME}\\s+on\\s`,
   'iy',
@@ -149,10 +205,10 @@ const ELEMENT = new RegExp(
 );
 
 /**
- * Check the text of extend view `extension` of `base`, masked like `executableDdlText`, against the strict grammar.
- * Function calls are not judged here; the caller scans them like in every other active source.
+ * Check the text of extension `extension` of `base`, masked like `executableDdlText`, against the strict grammar
+ * of its kind. Function calls are not judged here; the caller scans them like in every other active source.
  */
-export function checkExtensionGrammar(text: string, base: string, extension: string): void {
+export function checkExtensionGrammar(text: string, base: string, extension: string, kind: ExtensionKind): void {
   const fail = (what: string) => refuse(`extension ${extension} ${what}`);
   const start = skipAnnotations(text, 0);
   if (start === null) throw fail('has a malformed annotation');
@@ -163,10 +219,13 @@ export function checkExtensionGrammar(text: string, base: string, extension: str
     at = pattern.lastIndex;
     return true;
   };
-  HEAD.lastIndex = at;
-  const head = HEAD.exec(text);
-  if (!head || canonicalDataSourceName(head[1]!) !== base) throw fail('does not start with an extend view statement');
-  at = HEAD.lastIndex;
+  const statement = HEAD[kind];
+  statement.lastIndex = at;
+  const head = statement.exec(text);
+  if (!head || canonicalDataSourceName(head[1]!) !== base) {
+    throw fail(`does not start with an ${kind === 'E' ? 'extend view' : 'extend view entity'} statement`);
+  }
+  at = statement.lastIndex;
   while (take(ASSOCIATION)) {
     const end = text.slice(at).search(/\{|\bassociation\b/i);
     const condition = text.slice(at, at + end);

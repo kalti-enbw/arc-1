@@ -43,6 +43,7 @@ describe('internal data-operation registry', () => {
       'DD08B',
       'DD26S',
       'DD27S',
+      'DDCDS_FROMCLAUSE',
       'DDDDLSRC',
       'DDLDEPENDENCY',
       'SEOMETAREL',
