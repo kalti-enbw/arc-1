@@ -139,7 +139,8 @@ With an active list, one logical request is decided exactly once:
 - every repository/entity/database alias of every node is compared against the list;
 - each CDS node needs active DDLS metadata and a complete source response declaring the entity named
   in the dependency graph. ARC-1 denies the request if this proof is missing, a function has unproven
-  data dependencies, or the view has an extension;
+  data dependencies, or the view has an extension that
+  [the extend-view rule](#cds-views-with-classic-extend-views) does not admit;
 - an access control counts only on the entry entity the request reads directly; it passes only when
   its merged runtime condition is proven to read nothing but the entity's own elements and
   association targets whose lineage passes like any source (see
@@ -197,7 +198,8 @@ While the list is active, these are refused rather than guessed at:
   than a provable association target — user-defined aspects, PFCG mappings and DCL functions read
   sources that the SQL dependency graph omits ([COMPAT-27](roadmap.md#compat-27)). SAP does not
   evaluate the access controls of nested views, so those do not refuse the request;
-- CDS views with active view extensions — the SQL graph does not prove all extension sources
+- CDS views with extensions outside the [extend-view rule](#cds-views-with-classic-extend-views):
+  extend view entities, extension text beyond its grammar, or an unreadable extension catalog
   ([COMPAT-28](roadmap.md#compat-28));
 - SQL and CDS functions with known or unproven implicit data dependencies, including
   `CURRENCY_CONVERSION`, `UNIT_CONVERSION` and `ABAP_SYSTEM_TIMEZONE`;
@@ -220,6 +222,7 @@ the feature that needs it:
 |---|---|---|
 | `DD02L` + `DDLDEPENDENCY` | Blocklist replacement lineage | Denied before catalog access; the policy cannot prove table lineage without both |
 | `ACMRTHEADER`, `ACMRTCOND`, `ACMDTCONDITION`, `ACMACCONDITION`, `ACMENTITYSTATUS`, `ACMDCLMETADATAEN`, `ACMDCLMETADATAIE`, `ACMDCLMETADATAIN`, `ACMROLE` or `DD08B` | Blocklist access-control lineage | No runtime table is read; every [access-controlled entry entity](#access-controlled-entry-entities) is refused with `DATA_LINEAGE_UNRESOLVED` |
+| `DDDDLSRC`, `DD26S`, `DD27S` or `DDLDEPENDENCY` | Blocklist extend-view lineage | No catalog is read; every [CDS view with classic extend views](#cds-views-with-classic-extend-views) is refused with `DATA_LINEAGE_UNRESOLVED` |
 | `TADIR` | `SAPSearch(tadir_lookup, source="db"\|"both")` | Denied; retry with `source="adt"` (which cannot see orphan/ghost TADIR rows) |
 | `SEOMETAREL` | `SAPNavigate(action="hierarchy")` | Denied; use `SAPRead(type="CLAS", include="definitions")` |
 | `SEOMETAREL` | Interface-implementer where-used augmentation | Returns native results **with an explicit incompleteness warning** |
@@ -270,6 +273,36 @@ condition refuses as before, as does a system without these tables. The graph's 
 still checked against the list as for any view. Each access-controlled entry entity adds at least
 nine fixed reads to the decision, plus one catalog read per entity a path starts from and the
 lineage reads of each path target.
+
+### CDS views with classic extend views
+
+SAP marks a view that has extensions with one `extendedView` link in its active DDLS metadata,
+whatever the number of extensions. The SQL dependency graph of the base view already contains the
+sources that extension fields join through the base's associations, but not the helper tables of the
+view generation (such as `DDDDLCHARTYPES`) and not the extension text. ARC-1 admits such a view only
+when all of these hold, each read being a fixed single-table query under the caller identity and the
+data-preview gate:
+
+- `DDLDEPENDENCY` maps the view's DDLS to exactly one active SQL view;
+- `DDDDLSRC` lists between 1 and 64 extensions of the view, all of them classic extend views
+  (`SOURCE_TYPE` `E`), and their number equals the `.APPEND` rows of `DD27S` for that SQL view;
+- every source in `DD26S` of that SQL view (at most 64) is either a node of the dependency graph or
+  passes the same lineage check as a direct source, so a blocked table is denied with its path;
+- each extension's active source is complete and passes the function check, and consists only of
+  annotations, one `extend view <base> with <name>` statement, `association [..] to <target> as
+  <_name> on <condition>` declarations with a plain condition, and an element list of `field`,
+  `alias.field`, `_assoc.field`, `_assoc` and `cast( … )` entries, optionally renamed with `as`.
+
+Extensions share the budget of 64 active DDLS sources per request with the CDS nodes. Anything
+else keeps the refusal: extend view entities, `union`, joins, `where`, `case`, parameters,
+`$session` elements, functions other than `cast`, a missing or unreadable catalog table, or a
+catalog table on the blocklist.
+
+The targets of associations that an extension declares and only exposes are not checked. They are
+reachable only through a CDS path expression, and the SQL analyzer refuses every association and
+column path while the blocklist is active. A path field that an extension reads through an
+association is a join in the dependency graph and is checked there. Admitting path expressions
+under the blocklist requires checking these targets first.
 
 ### Cost, and what this is not
 
