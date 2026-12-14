@@ -8,7 +8,7 @@ import {
   AccessControlRuntimeError,
   proveAccessControlRuntime,
 } from './access-control-runtime.js';
-import { CdsExtensionError, checkExtensionGrammar, readClassicExtensions, skipAnnotations } from './cds-extension.js';
+import { CdsExtensionError, checkExtensionGrammar, readExtensions, skipAnnotations } from './cds-extension.js';
 import type { SourceReadResult } from './client.js';
 import {
   asciiTrim,
@@ -744,9 +744,9 @@ export class DataSourceBlocklistGuard {
   }
 
   /**
-   * Admit a base view whose active metadata advertises classic extend views. The graph already holds
-   * the sources their fields join; this proves the rest (see cds-extension.ts): every source of the
-   * generated SQL view that the graph does not name, and the strict grammar of every extension text.
+   * Admit a base view whose active metadata advertises extensions. The graph already holds the sources
+   * their fields join; this proves the rest (see cds-extension.ts): every source of the generated SQL
+   * view or of the CDS entity that the graph does not name, and the strict grammar of every extension text.
    * Any other outcome, including an unreadable catalog table, keeps the extension refusal.
    */
   private async proveExtensions(base: string, graphSources: ReadonlySet<string>): Promise<void> {
@@ -763,7 +763,7 @@ export class DataSourceBlocklistGuard {
     if (this.provingExtensions.has(base)) throw refuse('the extension lineage leads back to the view');
     this.provingExtensions.add(base);
     try {
-      const { extensions, sources } = await readClassicExtensions((sql, maxRows) => {
+      const { kind, extensions, sources } = await readExtensions((sql, maxRows) => {
         this.metadataRequests += 1;
         return this.backend.readAccessControlRows(sql, maxRows);
       }, base);
@@ -778,7 +778,7 @@ export class DataSourceBlocklistGuard {
         }
         this.inspectedExtensions.add(extension);
         const executable = await this.readExecutableDdl(extension);
-        checkExtensionGrammar(executable, base, extension);
+        checkExtensionGrammar(executable, base, extension, kind);
         assertFunctionCalls(extension, executable, executable);
       }
     } catch (error) {

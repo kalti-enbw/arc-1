@@ -6,8 +6,8 @@ import { analyzeSqlDataSources } from '../../../src/adt/sql-source-analyzer.js';
 import { type AcmTables, acmQuery, acmTables } from '../../helpers/acm-runtime.js';
 
 /**
- * CDS views with classic extend views under the blocklist. The graphs are SAP_BASIS 816 captures of
- * standard views; customer objects are replaced by neutral ZEXT_* names.
+ * CDS views with classic extend views and view entities with extensions under the blocklist. The graphs
+ * are SAP_BASIS 816 captures of standard views; customer objects are replaced by neutral ZEXT_* names.
  */
 const fixture = (name: string) =>
   readFileSync(new URL(`../../fixtures/xml/cds-dependency-graph-816-extended-${name}.xml`, import.meta.url), 'utf8');
@@ -17,11 +17,14 @@ type Extension = { name: string; type?: string; append: string; text: string };
 interface World {
   base: string;
   graph: string;
+  /** Classic CDS views only; a view entity (`kind: 'X'`) has none. */
   sqlView: string;
+  /** `X`: the base is a view entity and `generated` holds its DDCDS_FROMCLAUSE sources. */
+  kind?: 'X';
   /** DDLS name -> source text of every CDS node of the graph and of every extension. */
   sources: Record<string, string>;
   extensions: Extension[];
-  /** DD26S rows of the generated SQL view of the base. */
+  /** DD26S rows of the generated SQL view of the base, or DDCDS_FROMCLAUSE rows of a view entity. */
   generated: string[];
   /** Entities whose repository search answers as CDS (all others are tables). */
   cds?: string[];
@@ -113,8 +116,15 @@ const COUNTRY: World = {
 };
 
 function tables(world: World, change: (rows: AcmTables) => void = () => {}): AcmTables {
-  const { base, sqlView, extensions, generated } = world;
-  const rows: AcmTables = {
+  const rows = world.kind === 'X' ? entityTables(world) : classicTables(world);
+  // An entry entity with an access control needs the runtime proof; the allowed tree reads nothing.
+  Object.assign(rows, acmTables(world.base));
+  change(rows);
+  return rows;
+}
+
+function classicTables({ base, sqlView, extensions, generated }: World): AcmTables {
+  return {
     DDLDEPENDENCY: [{ DDLNAME: base, OBJECTTYPE: 'VIEW', STATE: 'A', OBJECTNAME: sqlView }],
     DDDDLSRC: extensions.map(({ name, type }) => ({
       DDLNAME: name,
@@ -135,10 +145,25 @@ function tables(world: World, change: (rows: AcmTables) => void = () => {}): Acm
       AS4LOCAL: 'A',
     })),
   };
-  // An entry entity with an access control needs the runtime proof; the allowed tree reads nothing.
-  Object.assign(rows, acmTables(base));
-  change(rows);
-  return rows;
+}
+
+/** A view entity has one dependency row, its CDS entity, and its sources in the CDS catalog. */
+function entityTables({ base, extensions, generated }: World): AcmTables {
+  return {
+    DDLDEPENDENCY: [{ DDLNAME: base, OBJECTTYPE: 'STOB', STATE: 'A', OBJECTNAME: base }],
+    DDDDLSRC: extensions.map(({ name, type }) => ({
+      DDLNAME: name,
+      SOURCE_TYPE: type ?? 'X',
+      PARENTNAME: base,
+      AS4LOCAL: 'A',
+    })),
+    DDCDS_FROMCLAUSE: generated.map((BASE_OBJ_NAME, index) => ({
+      ENTITY_NAME: base,
+      BASE_OBJ_POS: String(index + 1),
+      BASE_OBJ_NAME,
+      AS4LOCAL: 'A',
+    })),
+  };
 }
 
 function backend(world: World, rows: AcmTables = tables(world)) {
@@ -291,8 +316,21 @@ describe('CDS views with classic extend views', () => {
         (rows: AcmTables) => rows.DD27S!.pop(),
         /has 0 append views/,
       ],
-      ['a view entity extension', (rows: AcmTables) => (rows.DDDDLSRC![0]!.SOURCE_TYPE = 'X'), /not a classic extend/],
-      ['an unknown extension type', (rows: AcmTables) => (rows.DDDDLSRC![0]!.SOURCE_TYPE = ''), /not a classic extend/],
+      [
+        'a view entity extension of a view with an SQL view',
+        (rows: AcmTables) => (rows.DDDDLSRC![0]!.SOURCE_TYPE = 'X'),
+        /not a view entity/,
+      ],
+      [
+        'an unknown extension type',
+        (rows: AcmTables) => (rows.DDDDLSRC![0]!.SOURCE_TYPE = ''),
+        /neither a classic extend view nor a view entity extension/,
+      ],
+      [
+        'extensions of two kinds',
+        (rows: AcmTables) => rows.DDDDLSRC!.push({ ...rows.DDDDLSRC![0]!, DDLNAME: 'ZEXT_OTHER', SOURCE_TYPE: 'X' }),
+        /ZEXT_OTHER is of another kind/,
+      ],
       ['no extension in the catalog', (rows: AcmTables) => (rows.DDDDLSRC = []), /no extend view/],
       ['no active SQL view', (rows: AcmTables) => (rows.DDLDEPENDENCY = []), /0 active SQL views/],
       [
@@ -461,6 +499,148 @@ describe('CDS views with classic extend views', () => {
     ])('applies the function check to %s', async (_, text, reason) => {
       await expect(enforce(withExtension(PROFITCENTER, text))).rejects.toMatchObject({
         reason: expect.stringMatching(reason),
+      });
+    });
+  });
+});
+
+describe('CDS view entities with extensions', () => {
+  const ADDRESS: World = {
+    base: 'I_ADDRORGNAMEPOSTALADDRESS',
+    graph: fixture('addrorgnamepostaladdress'),
+    sqlView: '',
+    kind: 'X',
+    sources: {
+      I_ADDRORGNAMEPOSTALADDRESS:
+        'define view entity I_AddrOrgNamePostalAddress as select from adrc { key adrc.addrnumber as AddressID }',
+    },
+    extensions: [
+      {
+        name: 'ZEXT_ADDRESS',
+        append: '',
+        text: `extend view entity I_AddrOrgNamePostalAddress with
+{
+  adrc.name_co as ZZCareOfName,
+  adrc.str_suppl1
+}`,
+      },
+    ],
+    generated: ['ADRC'],
+    cds: ['I_ADDRORGNAMEPOSTALADDRESS'],
+  };
+  const header = 'extend view entity I_AddrOrgNamePostalAddress with';
+
+  it('admits a view entity whose extension reads its catalog sources', async () => {
+    const b = backend(ADDRESS);
+    await expect(enforce(ADDRESS, ['USR02'], b)).resolves.toBeUndefined();
+    expect(b.readActiveDdlSource).toHaveBeenCalledWith('ZEXT_ADDRESS');
+    // ADRC is a graph node; it needs no proof of its own.
+    expect(b.searchObject.mock.calls.map(([name]) => name)).toEqual(['I_ADDRORGNAMEPOSTALADDRESS']);
+    const statements = b.readAccessControlRows.mock.calls.map(([sql]) => sql.match(/FROM (\S+)/)?.[1]);
+    expect(statements).toEqual(expect.arrayContaining(['DDDDLSRC', 'DDLDEPENDENCY', 'DDCDS_FROMCLAUSE']));
+    expect(statements).not.toContain('DD26S');
+    expect(statements).not.toContain('DD27S');
+  });
+
+  it.each([
+    [
+      'an exposed association with an annotation',
+      `${header}
+  association [0..1] to I_Country as _ZZCountry on $projection.ZZCountry = _ZZCountry.Country
+{
+  @UI.textArrangement: #TEXT_FIRST
+  adrc.country as ZZCountry,
+  _ZZCountry
+}`,
+    ],
+    ['a path field and an association of the source', `${header} { _Base.ZZField as ZZField, _Base._ZZAssociation }`],
+    ['a cast element', `${header} { cast( adrc.name_co as abap.char( 40 ) ) as ZZName }`],
+  ])('admits %s', async (_, text) => {
+    const b = backend(withExtension(ADDRESS, text));
+    await expect(enforce(withExtension(ADDRESS, text), ['USR02'], b)).resolves.toBeUndefined();
+    expect(b.searchObject.mock.calls.map(([name]) => name)).toEqual(['I_ADDRORGNAMEPOSTALADDRESS']);
+  });
+
+  it('proves a catalog source that the graph does not name', async () => {
+    const world: World = { ...ADDRESS, generated: ['ADRC', 'ZEXT_ADDRESSTABLE'] };
+    const b = backend(world);
+    await expect(enforce(world, ['USR02'], b)).resolves.toBeUndefined();
+    expect(b.readTableReplacement).toHaveBeenCalledWith('ZEXT_ADDRESSTABLE');
+  });
+
+  it('denies a blocked catalog source with its path when only the catalog lists it', async () => {
+    const world: World = { ...ADDRESS, generated: ['ADRC', 'USR02'] };
+    await expect(enforce(world)).rejects.toMatchObject({
+      code: 'DATA_SOURCE_BLOCKED',
+      matchedSource: 'USR02',
+      sourcePath: ['I_ADDRORGNAMEPOSTALADDRESS', 'USR02'],
+    });
+  });
+
+  describe('keeps the extension refusal', () => {
+    it.each([
+      [
+        'a base with an SQL view',
+        (rows: AcmTables) => (rows.DDLDEPENDENCY![0]!.OBJECTTYPE = 'VIEW'),
+        /not a view entity with one active CDS entity/,
+      ],
+      ['a base without a CDS entity', (rows: AcmTables) => (rows.DDLDEPENDENCY = []), /not a view entity/],
+      [
+        'a base with a second dependency',
+        (rows: AcmTables) => rows.DDLDEPENDENCY!.push({ ...rows.DDLDEPENDENCY![0]!, OBJECTTYPE: 'VIEW' }),
+        /DDLDEPENDENCY exceeds row limit 1/,
+      ],
+      ['no catalog source', (rows: AcmTables) => (rows.DDCDS_FROMCLAUSE = []), /CDS entity of .* has no sources/],
+      [
+        'more than 64 catalog sources',
+        (rows: AcmTables) =>
+          (rows.DDCDS_FROMCLAUSE = Array.from({ length: 65 }, (_, i) => ({
+            ENTITY_NAME: 'I_ADDRORGNAMEPOSTALADDRESS',
+            BASE_OBJ_NAME: `T${i}`,
+            AS4LOCAL: 'A',
+          }))),
+        /DDCDS_FROMCLAUSE exceeds row limit 64/,
+      ],
+      [
+        'a classic extend view next to a view entity extension',
+        (rows: AcmTables) => rows.DDDDLSRC!.push({ ...rows.DDDDLSRC![0]!, DDLNAME: 'ZEXT_OTHER', SOURCE_TYPE: 'E' }),
+        /ZEXT_OTHER is of another kind/,
+      ],
+    ])('for %s', async (_, change, reason) => {
+      const b = backend(ADDRESS, tables(ADDRESS, change));
+      await expect(enforce(ADDRESS, ['USR02'], b)).rejects.toMatchObject(refusal(/extension outside the SQL graph/));
+      await expect(enforce(ADDRESS, ['USR02'], b)).rejects.toMatchObject({ reason: expect.stringMatching(reason) });
+      expect(b.readActiveDdlSource).not.toHaveBeenCalledWith('ZEXT_ADDRESS');
+    });
+
+    it.each([
+      [
+        'a classic extend view statement',
+        'extend view I_AddrOrgNamePostalAddress with ZEXT_Address { adrc.name_co as ZZA }',
+      ],
+      ['another base view', 'extend view entity I_Country with { adrc.name_co as ZZA }'],
+      ['a case expression', `${header} { case adrc.name_co when '1' then 'A' else 'B' end as ZZA }`],
+      ['a path with two steps', `${header} { _Base._Country.Country as ZZA }`],
+      ['a key element', `${header} { key adrc.name_co as ZZA }`],
+    ])('for %s in the extension text', async (_, text) => {
+      await expect(enforce(withExtension(ADDRESS, text))).rejects.toMatchObject({
+        code: 'DATA_LINEAGE_UNRESOLVED',
+        reason: expect.stringMatching(/outside the SQL graph: extension ZEXT_ADDRESS /),
+      });
+    });
+
+    it('when DDCDS_FROMCLAUSE is on the blocklist', async () => {
+      const b = backend(ADDRESS);
+      await expect(enforce(ADDRESS, ['DDCDS_FROMCLAUSE'], b)).rejects.toMatchObject({
+        reason: expect.stringMatching(/a table the extension proof reads is on the blocklist/),
+      });
+      expect(b.readActiveDdlSource).not.toHaveBeenCalledWith('ZEXT_ADDRESS');
+    });
+
+    it('applies the function check to the extension text', async () => {
+      const text = `${header} association [0..1] to I_Country as _C on currency_conversion( amount = a ) = 1 { adrc.name_co as ZZA }`;
+      await expect(enforce(withExtension(ADDRESS, text))).rejects.toMatchObject({
+        reason: expect.stringMatching(/implicit data dependencies/),
       });
     });
   });
