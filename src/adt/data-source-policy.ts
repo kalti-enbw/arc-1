@@ -8,6 +8,7 @@ import {
   AccessControlRuntimeError,
   proveAccessControlRuntime,
 } from './access-control-runtime.js';
+import { CdsExtensionError, checkExtensionGrammar, readClassicExtensions, skipAnnotations } from './cds-extension.js';
 import type { SourceReadResult } from './client.js';
 import {
   asciiTrim,
@@ -127,34 +128,27 @@ function executableDdlText(source: string): string {
 
 /** Locate the view declaration after leading annotations without parsing or rewriting its SELECT. */
 function activeViewDeclaration(text: string): RegExpExecArray | null {
-  const annotation = /\s*@\s*[A-Za-z_][\w/]*(?:\s*\.\s*[A-Za-z_][\w/]*)*(?:\s*:\s*)?/y;
-  const scalar = /(?:#[\w.]+|true\b|false\b|[+-]?\d+(?:\.\d+)?)/iy;
-  let offset = 0;
-  for (;;) {
-    annotation.lastIndex = offset;
-    const entry = annotation.exec(text);
-    if (!entry) break;
-    offset = annotation.lastIndex;
-    if (!entry[0].trimEnd().endsWith(':')) continue;
-    if (text[offset] === '{' || text[offset] === '[') {
-      // CDS annotation records and arrays can nest across lines. Comments and literals are already masked.
-      const closing: string[] = [];
-      do {
-        const char = text[offset++];
-        if (char === '{' || char === '[') closing.push(char === '{' ? '}' : ']');
-        else if ((char === '}' || char === ']') && closing.pop() !== char) return null;
-      } while (closing.length && offset < text.length);
-      if (closing.length) return null;
-    } else {
-      scalar.lastIndex = offset;
-      if (!scalar.test(text)) return null;
-      offset = scalar.lastIndex;
-    }
-  }
+  const offset = skipAnnotations(text, 0);
+  if (offset === null) return null;
   const declaration =
     /\s*(?:define\s+)?(?:writable\s+)?(?:root\s+)?view\s+(?:entity\s+)?([A-Za-z0-9_/$]+)(?:\s*(\()|(?=\s+(?:as|with|provider)\b))/iy;
   declaration.lastIndex = offset;
   return declaration.exec(text);
+}
+
+/** Refuse implicit data dependencies and every call outside the reviewed table-independent set. */
+function assertFunctionCalls(source: string, executable: string, callText: string): void {
+  if (IMPLICIT_DATA_IDENTIFIER.test(executable)) {
+    throw new DataSourceLineageError(
+      `active DDLS source ${source} contains a function with implicit data dependencies`,
+    );
+  }
+  for (const match of callText.matchAll(/(?<![A-Za-z0-9_/$])([A-Za-z0-9_/$]+)\s*\(/g)) {
+    const name = match[1]!.toUpperCase();
+    if (!CDS_TABLE_INDEPENDENT_CALLS.has(name)) {
+      throw new DataSourceLineageError(`active DDLS source ${source} calls an unverified function ${name}`);
+    }
+  }
 }
 
 const graphParser = new XMLParser({
@@ -350,7 +344,7 @@ export interface DataSourcePolicyBackend {
   readDependencyGraph(path: string, accept: string): Promise<string>;
   readActiveDdlMetadata(name: string): Promise<string>;
   readActiveDdlSource(name: string): Promise<Pick<SourceReadResult, 'statusCode' | 'source'>>;
-  /** One fixed single-table TABLE_QUERY on an access-control runtime table. */
+  /** One fixed single-table TABLE_QUERY on an access-control runtime or extension catalog table. */
   readAccessControlRows(sql: string, maxRows: number): Promise<{ columns: string[]; rows: Record<string, string>[] }>;
 }
 
@@ -360,9 +354,13 @@ export class DataSourceBlocklistGuard {
   private metadataRequests = 0;
   private graphNodes = 0;
   private readonly inspectedDdlSources = new Map<string, string>();
+  /** Extend views read in this request; they share the active DDLS source budget. */
+  private readonly inspectedExtensions = new Set<string>();
+  /** Base views whose extension proof is running; a source that leads back to one is a cycle. */
+  private readonly provingExtensions = new Set<string>();
   /** Entry entities whose access control was proven in this request; never shared across requests. */
   private readonly provenAccessControls = new Set<string>();
-  /** Access-control path targets whose lineage passed in this request; never shared across requests. */
+  /** Access-control path targets and extension sources whose lineage passed in this request; never shared across requests. */
   private readonly provenPathTargets = new Set<string>();
 
   constructor(
@@ -682,7 +680,7 @@ export class DataSourceBlocklistGuard {
           throw new DataSourceLineageError(`CDS graph did not prove a consistent entity for DDLS source ${source}`);
         }
         if (!inspected) {
-          if (this.inspectedDdlSources.size >= MAX_ACTIVE_DDL_SOURCES) {
+          if (this.inspectedDdlSources.size + this.inspectedExtensions.size >= MAX_ACTIVE_DDL_SOURCES) {
             throw new DataSourceLineageError('active DDLS source inspection limit exceeded');
           }
           this.metadataRequests += 1;
@@ -707,24 +705,12 @@ export class DataSourceBlocklistGuard {
           }
           const links = Array.isArray(metadata.link) ? metadata.link : metadata.link ? [metadata.link] : [];
           if (links.some((link) => asRecord(link) && attribute(asRecord(link)!, 'rel') === EXTENDED_VIEW_REL)) {
-            throw new DataSourceLineageError(`active DDLS source ${source} has an extension outside the SQL graph`);
+            await this.proveExtensions(source, graphSources);
           }
-          this.metadataRequests += 1;
-          const { source: text, statusCode } = await this.backend.readActiveDdlSource(source);
-          if (statusCode !== 200 || !text || text.length > MAX_ACTIVE_DDL_SOURCE_CHARS) {
-            throw new DataSourceLineageError(
-              `active DDLS source ${source} requires a complete response within the input limit`,
-            );
-          }
-          const executable = executableDdlText(text);
+          const executable = await this.readExecutableDdl(source);
           const declaration = activeViewDeclaration(executable);
           if (!declaration || canonicalDataSourceName(declaration[1]!) !== entity) {
             throw new DataSourceLineageError(`active DDLS source ${source} did not declare the expected CDS entity`);
-          }
-          if (IMPLICIT_DATA_IDENTIFIER.test(executable)) {
-            throw new DataSourceLineageError(
-              `active DDLS source ${source} contains a function with implicit data dependencies`,
-            );
           }
           // A classic field list follows the verified declaration. Scan every later call normally.
           const bodyStart = declaration.index + declaration[0].length;
@@ -736,18 +722,96 @@ export class DataSourceBlocklistGuard {
           callText = callText.replace(/\b(from|join)\s+([A-Za-z0-9_/$]+)\s*\(/gi, (whole, _keyword, name: string) =>
             graphSources.has(name.toUpperCase()) ? whole.replace(/\($/, ' ') : whole,
           );
-          for (const match of callText.matchAll(/(?<![A-Za-z0-9_/$])([A-Za-z0-9_/$]+)\s*\(/g)) {
-            const name = match[1]!.toUpperCase();
-            if (!CDS_TABLE_INDEPENDENT_CALLS.has(name)) {
-              throw new DataSourceLineageError(`active DDLS source ${source} calls an unverified function ${name}`);
-            }
-          }
+          assertFunctionCalls(source, executable, callText);
           this.inspectedDdlSources.set(source, entity);
         }
       }
       for (const child of node.children) await visit(child);
     };
     await visit(graph);
+  }
+
+  /** The complete active source of one DDLS with comments and literals masked. */
+  private async readExecutableDdl(source: string): Promise<string> {
+    this.metadataRequests += 1;
+    const { source: text, statusCode } = await this.backend.readActiveDdlSource(source);
+    if (statusCode !== 200 || !text || text.length > MAX_ACTIVE_DDL_SOURCE_CHARS) {
+      throw new DataSourceLineageError(
+        `active DDLS source ${source} requires a complete response within the input limit`,
+      );
+    }
+    return executableDdlText(text);
+  }
+
+  /**
+   * Admit a base view whose active metadata advertises classic extend views. The graph already holds
+   * the sources their fields join; this proves the rest (see cds-extension.ts): every source of the
+   * generated SQL view that the graph does not name, and the strict grammar of every extension text.
+   * Any other outcome, including an unreadable catalog table, keeps the extension refusal.
+   */
+  private async proveExtensions(base: string, graphSources: ReadonlySet<string>): Promise<void> {
+    const refuse = (detail: string) =>
+      new DataSourceLineageError(`active DDLS source ${base} has an extension outside the SQL graph: ${detail}`);
+    const blocked = new Set(this.blockedSources.map((name) => canonicalDataSourceName(name)));
+    if (INTERNAL_DATA_OPERATIONS.extension_lineage.sources.some((table) => blocked.has(table))) {
+      throw refuse('a table the extension proof reads is on the blocklist');
+    }
+    const reason = (error: unknown) =>
+      error instanceof CdsExtensionError || error instanceof AccessControlRuntimeError
+        ? error.message
+        : safeLineageFailureReason(error);
+    if (this.provingExtensions.has(base)) throw refuse('the extension lineage leads back to the view');
+    this.provingExtensions.add(base);
+    try {
+      const { extensions, sources } = await readClassicExtensions((sql, maxRows) => {
+        this.metadataRequests += 1;
+        return this.backend.readAccessControlRows(sql, maxRows);
+      }, base);
+      for (const source of sources) {
+        if (graphSources.has(source)) continue;
+        await this.proveSideSource(base, [base], source, `extension source ${source}`, refuse);
+      }
+      for (const extension of extensions) {
+        // The base itself takes one more slot of the shared budget.
+        if (this.inspectedDdlSources.size + this.inspectedExtensions.size + 1 >= MAX_ACTIVE_DDL_SOURCES) {
+          throw refuse('the active DDLS source inspection limit would be exceeded');
+        }
+        this.inspectedExtensions.add(extension);
+        const executable = await this.readExecutableDdl(extension);
+        checkExtensionGrammar(executable, base, extension);
+        assertFunctionCalls(extension, executable, executable);
+      }
+    } catch (error) {
+      throw error instanceof DataSourcePolicyError || error instanceof DataSourceLineageError
+        ? error
+        : refuse(reason(error));
+    } finally {
+      this.provingExtensions.delete(base);
+    }
+  }
+
+  /** Prove the lineage of an entity that no graph names: a blocked hit keeps its path, anything else refuses. */
+  private async proveSideSource(
+    entry: string,
+    prefix: string[],
+    entity: string,
+    description: string,
+    refuse: (detail: string) => Error,
+  ): Promise<void> {
+    if (this.provenPathTargets.has(entity)) return;
+    try {
+      await enforceBlockedDataSources([entity], this.blockedSources, this.resolver(false));
+    } catch (error) {
+      // A blocked source behind the entity blocks the entry whatever the proof compares.
+      if (error instanceof DataSourcePolicyError && error.code === 'DATA_SOURCE_BLOCKED') {
+        throw new DataSourcePolicyError(error.code, entry, [...prefix, ...error.sourcePath], error.reason, {
+          matchedSource: error.matchedSource,
+        });
+      }
+      const reason = error instanceof DataSourcePolicyError ? error.reason : safeLineageFailureReason(error);
+      throw refuse(`${description}, whose lineage is unresolved: ${reason}`);
+    }
+    this.provenPathTargets.add(entity);
   }
 
   /**
@@ -776,24 +840,13 @@ export class DataSourceBlocklistGuard {
       throw refuse(error instanceof AccessControlRuntimeError ? error.message : safeLineageFailureReason(error));
     }
     for (const target of targets) {
-      if (this.provenPathTargets.has(target.entity)) continue;
-      try {
-        await enforceBlockedDataSources([target.entity], this.blockedSources, this.resolver(false));
-      } catch (error) {
-        // A blocked source behind the path blocks the entry whatever the predicate compares.
-        if (error instanceof DataSourcePolicyError && error.code === 'DATA_SOURCE_BLOCKED') {
-          throw new DataSourcePolicyError(
-            error.code,
-            graph.name,
-            [graph.name, target.path, ...error.sourcePath],
-            error.reason,
-            { matchedSource: error.matchedSource },
-          );
-        }
-        const reason = error instanceof DataSourcePolicyError ? error.reason : safeLineageFailureReason(error);
-        throw refuse(`association path ${target.path} reads ${target.entity}, whose lineage is unresolved: ${reason}`);
-      }
-      this.provenPathTargets.add(target.entity);
+      await this.proveSideSource(
+        graph.name,
+        [graph.name, target.path],
+        target.entity,
+        `association path ${target.path} reads ${target.entity}`,
+        refuse,
+      );
     }
     this.provenAccessControls.add(entity);
   }

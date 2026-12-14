@@ -122,7 +122,8 @@ function artifact(row: Row, column: string): string {
   return name;
 }
 
-async function select(
+/** One fixed single-table read; refuses a missing column or more rows than `limit`. */
+export async function select(
   read: AccessControlRowReader,
   table: string,
   columns: string[],

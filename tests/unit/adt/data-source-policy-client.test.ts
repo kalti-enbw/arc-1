@@ -33,7 +33,10 @@ const calls = [
   ['TABLE_CONTENTS', (c: InstanceType<typeof AdtClient>) => c.getTableContents('SCARR')],
 ] as const;
 const posts = () => mockFetch.mock.calls.filter(([, opts]) => opts.method === 'POST');
-const appPosts = () => posts().filter(([, opts]) => !/FROM (DD02L AS d|ACM|DD08B)/.test(String(opts.body)));
+const appPosts = () =>
+  posts().filter(
+    ([, opts]) => !/FROM (DD02L AS d|ACM|DD08B|DDLDEPENDENCY|DDDDLSRC|DD26S|DD27S)/.test(String(opts.body)),
+  );
 const acmPosts = () => posts().filter(([, opts]) => /^SELECT .* FROM (ACM|DD08B)/s.test(String(opts.body)));
 function client(blockedDataSources = ['USR02'], maxDataPreviewResponseBytes = 2 * 1024 * 1024) {
   const c = new AdtClient({
