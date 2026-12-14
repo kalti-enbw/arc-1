@@ -547,6 +547,18 @@ describe('merged access-control runtime condition of an entry entity', () => {
     for (const sql of statements) expect(sql).not.toMatch(/JOIN|ORDER BY|~/);
   });
 
+  it('matches negated operators against the ten characters SAP stores', async () => {
+    const tree: AcmNode[] = [
+      { logic: 'AND', arity: 3 },
+      { path: 'FIELDVIEW', op: 'IS NOT INITIAL', cond: 'COMPANYCODE IS NOT INITIAL' },
+      { path: 'FIELDVIEW', op: 'IS NOT NULL', cond: 'ADDRESSID IS NOT NULL' },
+      { path: 'FIELDVIEW', op: 'NOT BETWEEN', cond: 'AMOUNT NOT BETWEEN 20 AND 300' },
+    ];
+    const tables = acmTables(E, tree);
+    expect(tables.ACMACCONDITION!.map((row) => row.COMP_OPER)).toEqual(['IS NOT INI', 'IS NOT NUL', 'NOT BETWEE']);
+    await expect(prove(tables).run).resolves.toEqual([]);
+  });
+
   it.each([
     [
       'a user-defined aspect',
