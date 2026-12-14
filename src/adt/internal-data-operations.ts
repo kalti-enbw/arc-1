@@ -64,12 +64,14 @@ export const INTERNAL_DATA_OPERATIONS: Record<InternalDataOperationId, InternalD
       'ACMDCLMETADATAIE',
       'ACMDCLMETADATAIN',
       'ACMROLE',
+      'ACMPFCGMAPPING',
+      'ACMAGGREGATE',
       'DD08B',
     ],
     consumer: 'Data-source policy access-control lineage of an entry CDS entity',
     criticality: 'core',
     guidance:
-      'The policy reads the merged access-control runtime condition and the association catalog of its paths to admit an access-controlled entry entity. Without these reads every such entity stays refused with DATA_LINEAGE_UNRESOLVED.',
+      'The policy reads the merged access-control runtime condition, the association catalog of its paths and its PFCG mapping policies to admit an access-controlled entry entity. Without these reads every such entity stays refused with DATA_LINEAGE_UNRESOLVED.',
   },
   tadir_lookup_db: {
     sources: ['TADIR'],

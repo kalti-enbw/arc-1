@@ -3,7 +3,15 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { AdtApiError } from '../../../src/adt/errors.js';
 import { unrestrictedSafetyConfig } from '../../../src/adt/safety.js';
 import { logger } from '../../../src/server/logger.js';
-import { type AcmNode, type AcmTables, acmPreviewXml, acmQuery, acmTables, dd08b } from '../../helpers/acm-runtime.js';
+import {
+  type AcmNode,
+  type AcmTables,
+  acmPreviewXml,
+  acmQuery,
+  acmTables,
+  addPfcgMapping,
+  dd08b,
+} from '../../helpers/acm-runtime.js';
 import { mockResponse } from '../../helpers/mock-fetch.js';
 
 const mockFetch = vi.fn();
@@ -764,6 +772,63 @@ describe('entry-level CDS access control through the real client', () => {
     });
     expect(appPosts()).toHaveLength(0);
   });
+
+  // Recorded 816 shape: the company-code hierarchy mapping of I_JournalEntryItem, whose policy reads
+  // the hierarchy subtree view.
+  const hierarchyLeaf: AcmNode = {
+    path: 'FIELDVIEW',
+    aspect: 'PFCG_AUTH',
+    op: '=',
+    cond: "( { COMPANYCODE } ) = ASPECT PFCG_AUTH( F_CC_HIER, PFCG_MAPPING = I_COMPANYCODEHIERAUTH, ACTVT = '03' )",
+  };
+  const mappedClient = (blocked: string[], source = 'I_COMPANYCODEHIERSUBTREE') => {
+    const tables = acmTables('I_JOURNALENTRYITEM', [{ logic: 'AND', arity: 2 }, companyLeaf, hierarchyLeaf]);
+    addPfcgMapping(tables, 'I_COMPANYCODEHIERAUTH', 'F_CC_HIER', source);
+    return dclClient('I_JOURNALENTRYITEM', entityGraph('I_JOURNALENTRYITEM', 'ACDOCA'), blocked, tables, 200, {
+      I_COMPANYCODEHIERSUBTREE: entityGraph('I_COMPANYCODEHIERSUBTREE', 'HRRP_NODE_N'),
+    });
+  };
+
+  it('refuses the entry when the data source of a PFCG mapping reads a blocked table', async () => {
+    const c = mappedClient(['HRRP_NODE_N']);
+    await expect(c.runQuery('SELECT * FROM I_JOURNALENTRYITEM', 1)).rejects.toMatchObject({
+      code: 'DATA_SOURCE_BLOCKED',
+      matchedSource: 'HRRP_NODE_N',
+      sourcePath: ['I_JOURNALENTRYITEM', 'I_COMPANYCODEHIERAUTH', 'I_COMPANYCODEHIERSUBTREE', 'HRRP_NODE_N'],
+    });
+    expect(appPosts()).toHaveLength(0);
+  });
+
+  it('allows the entry when no source behind its PFCG mapping is blocked', async () => {
+    const c = mappedClient(['USR02']);
+    await expect(c.runQuery('SELECT * FROM I_JOURNALENTRYITEM', 1)).resolves.toBeDefined();
+    expect(appPosts()).toHaveLength(1);
+    const reads = acmPosts().map(([, opts]) => String(opts.body).match(/FROM (\S+)/)?.[1]);
+    expect(reads.slice(-2)).toEqual(['ACMPFCGMAPPING', 'ACMAGGREGATE']);
+  });
+
+  it('refuses the entry when the data source of a PFCG mapping has no provable lineage', async () => {
+    const c = mappedClient(['USR02'], 'I_UNKNOWN');
+    await expect(c.runQuery('SELECT * FROM I_JOURNALENTRYITEM', 1)).rejects.toMatchObject({
+      code: 'DATA_LINEAGE_UNRESOLVED',
+      reason: expect.stringContaining(
+        'PFCG mapping I_COMPANYCODEHIERAUTH reads I_UNKNOWN, whose lineage is unresolved',
+      ),
+    });
+    expect(appPosts()).toHaveLength(0);
+  });
+
+  it.each(['ACMPFCGMAPPING', 'ACMAGGREGATE'])(
+    'refuses a PFCG mapping without reads when %s is blocked',
+    async (table) => {
+      const c = mappedClient([table]);
+      await expect(c.runQuery('SELECT * FROM I_JOURNALENTRYITEM', 1)).rejects.toMatchObject({
+        code: 'DATA_LINEAGE_UNRESOLVED',
+        reason: expect.stringContaining('a table the access-control proof reads is on the blocklist'),
+      });
+      expect(acmPosts()).toHaveLength(0);
+    },
+  );
 
   it('refuses an association missing from the catalog of the entry entity', async () => {
     const tables = lineItem('I_OPERATIONALACCTGDOCITEM', 'I_CLEAN');

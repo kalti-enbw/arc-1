@@ -750,10 +750,34 @@ export class DataSourceBlocklistGuard {
     await visit(graph);
   }
 
+  /** Prove the lineage of an entity that no graph names: a blocked hit keeps its path, anything else refuses. */
+  private async proveSideSource(
+    entry: string,
+    prefix: string[],
+    entity: string,
+    description: string,
+    refuse: (detail: string) => Error,
+  ): Promise<void> {
+    if (this.provenPathTargets.has(entity)) return;
+    try {
+      await enforceBlockedDataSources([entity], this.blockedSources, this.resolver(false));
+    } catch (error) {
+      // A blocked source behind the entity blocks the entry whatever the proof compares.
+      if (error instanceof DataSourcePolicyError && error.code === 'DATA_SOURCE_BLOCKED') {
+        throw new DataSourcePolicyError(error.code, entry, [...prefix, ...error.sourcePath], error.reason, {
+          matchedSource: error.matchedSource,
+        });
+      }
+      const reason = error instanceof DataSourcePolicyError ? error.reason : safeLineageFailureReason(error);
+      throw refuse(`${description}, whose lineage is unresolved: ${reason}`);
+    }
+    this.provenPathTargets.add(entity);
+  }
+
   /**
    * Admit an access-controlled entry entity only when its merged runtime condition reads nothing but
-   * its own elements, the session, the caller's authorizations and association targets whose SQL
-   * lineage passes like any direct source. Any other outcome, including a blocked, missing
+   * its own elements, the session, the caller's authorizations, and association targets and PFCG
+   * mapping data sources whose SQL lineage passes like any direct source. Any other outcome, including a blocked, missing
    * (SAP_BASIS 750) or unreadable runtime table, keeps the access-control refusal.
    */
   private async proveEntryAccessControl(graph: CdsDependencyNode): Promise<void> {
@@ -776,24 +800,15 @@ export class DataSourceBlocklistGuard {
       throw refuse(error instanceof AccessControlRuntimeError ? error.message : safeLineageFailureReason(error));
     }
     for (const target of targets) {
-      if (this.provenPathTargets.has(target.entity)) continue;
-      try {
-        await enforceBlockedDataSources([target.entity], this.blockedSources, this.resolver(false));
-      } catch (error) {
-        // A blocked source behind the path blocks the entry whatever the predicate compares.
-        if (error instanceof DataSourcePolicyError && error.code === 'DATA_SOURCE_BLOCKED') {
-          throw new DataSourcePolicyError(
-            error.code,
-            graph.name,
-            [graph.name, target.path, ...error.sourcePath],
-            error.reason,
-            { matchedSource: error.matchedSource },
-          );
-        }
-        const reason = error instanceof DataSourcePolicyError ? error.reason : safeLineageFailureReason(error);
-        throw refuse(`association path ${target.path} reads ${target.entity}, whose lineage is unresolved: ${reason}`);
-      }
-      this.provenPathTargets.add(target.entity);
+      await this.proveSideSource(
+        graph.name,
+        [graph.name, target.path],
+        target.entity,
+        target.mapping
+          ? `PFCG mapping ${target.path} reads ${target.entity}`
+          : `association path ${target.path} reads ${target.entity}`,
+        refuse,
+      );
     }
     this.provenAccessControls.add(entity);
   }
