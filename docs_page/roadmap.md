@@ -74,7 +74,7 @@ sequence.
 | [COMPAT-06](#compat-06) | Outbound proxy policy beyond the direct SAP client | P2 | M | Needs research | Compatibility |
 | [COMPAT-07](#compat-07) | CDS view-entity replacement lineage | P2 | S | Needs research | Compatibility |
 | [COMPAT-26](#compat-26) | CDS join-result wrapper lineage | P3 | S | Needs research | Compatibility |
-| [COMPAT-27](#compat-27) | Prove DCL path, aspect, mapping and function lineage under the data-source blocklist | P2 | M | Needs research | Compatibility |
+| [COMPAT-27](#compat-27) | Prove DCL aspect, mapping and function lineage under the data-source blocklist | P2 | M | Needs research | Compatibility |
 | [COMPAT-28](#compat-28) | Prove extended CDS view lineage under the data-source blocklist | P2 | M | Needs research | Compatibility |
 | [COMPAT-16](#compat-16) | API-release directory cleanup | P2 | S | Needs research | Compatibility |
 | [COMPAT-17](#compat-17) | Direct package browser release coverage | P2 | S | Needs research | Compatibility |
@@ -356,23 +356,24 @@ have. Validate its exact shape as for set operands, pass its sources into the no
 keep unknown kinds fail-closed.
 
 <a id="compat-27"></a>
-### COMPAT-27 — Prove DCL path, aspect, mapping and function lineage under the data-source blocklist
+### COMPAT-27 — Prove DCL aspect, mapping and function lineage under the data-source blocklist
 
 - **Priority / effort / status:** P2 / M / Needs research
 - **Category:** Compatibility
 
 **Remaining gap.** The active blocklist admits a CDS view whose entry entity has an access control
 only when the merged ACM runtime condition (816) reads nothing but the entity's own elements, the
-session and the caller's authorizations. It still refuses association paths (`PATHVIEW`), user-defined
-aspects, `pfcg_mapping`, DCL functions such as `custom_configuration_values` or
-`toggle_runtime_state`, quantifiers, parameters, SACF scenarios and runtime inheritance, because
-their sources are absent from SAP's SQL dependency graph and can expose a blocked source through
-result-row presence. Path conditions alone refuse many released views.
+session, the caller's authorizations and association path targets, each resolved through the entry
+entity's associations and checked like a direct source. It still refuses user-defined aspects,
+`pfcg_mapping`, DCL functions such as `custom_configuration_values` or `toggle_runtime_state`,
+`$parameters`, SACF scenarios and runtime inheritance, because their sources are absent from SAP's
+SQL dependency graph and can expose a blocked source through result-row presence. Released views
+such as `I_JournalEntryItem` and `I_OperationalAcctgDocItem` combine path conditions with
+`pfcg_mapping` leaves and stay refused.
 
-**Resume with.** Resolve a `PATHVIEW` head through the entry entity's own associations (also
-multi-level and prefix-renamed), run the graph check on each target and refuse any blocked hit;
-then capture aspect entities (`ACMASPECT.ENTITY_NAME`), mapping data sources and function inputs.
-Keep unknown forms fail-closed.
+**Resume with.** Capture aspect entities (`ACMASPECT.ENTITY_NAME`), mapping data sources
+(`ACMPFCGMAPPING.DATASOURCE_NAME`) and function inputs, then run the same lineage check on each and
+refuse any blocked hit. Keep unknown forms fail-closed.
 
 <a id="compat-28"></a>
 ### COMPAT-28 — Prove extended CDS view lineage under the data-source blocklist

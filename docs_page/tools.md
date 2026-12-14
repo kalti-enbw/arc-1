@@ -2187,10 +2187,11 @@ chunking splits it. Supported: joins, unions, nested subqueries, CTEs, parameter
 hierarchy sources, aggregates. Refused: ABAP comments, host expressions, `FOR ALL ENTRIES`, dynamic
 sources, `WITH PRIVILEGED ACCESS`, client override, secondary connections, association/column paths,
 `SELECT SINGLE`, caller `INTO` targets, multiple statements, CDS table functions, CDS views whose
-entry entity has an access control that reads another entity or configuration (paths, user-defined
+entry entity has an access control that reads configuration or another entity (user-defined
 aspects, PFCG mappings, DCL functions) or cannot be proven current, extended CDS views, and functions
 with known or unproven implicit data reads. An entry access control whose merged runtime condition
-(816) reads only the entity's own elements, the session and the caller's authorizations passes.
+(816) reads only the entity's own elements, the session, the caller's authorizations and association
+path targets passes; each path target is checked against the list like a direct source.
 Access controls of nested views are not evaluated by SAP and do not refuse the query.
 An active CDS source with an unreviewed function call and direct SQL scalar functions outside the
 reviewed table-independent subset are also refused.

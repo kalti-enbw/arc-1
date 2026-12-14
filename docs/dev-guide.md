@@ -1552,6 +1552,13 @@ Gotchas worth knowing before changing anything here:
   `ACMRTHEADER.CHANGED_AT` with `ACMROLE.CREATED_AT` (both UTC); `DCLACTIVE_*` is local time. Value
   shapes (32-hex RAW16, blank-padded INT4, `YYYYMMDDhhmmss.fffffff`) are from live 816 TABLE_QUERY;
   `tests/helpers/acm-runtime.ts` mirrors them. Memoize only per guard, never across requests.
+- **Resolve `PATHVIEW` heads through the entry entity, never the inheritance source.** `ENTITY_ID`
+  of an inherited leaf is the inheriting entity, and the same association name can lead to another
+  target in the source. `DD08B` (`STRUCOBJN`, `ASSOCIATIONNAME`, `AS4LOCAL = 'A'`) lists every
+  association of an entity, including exposed, redirected (`STRUCOBJN_T` is the redirect target)
+  and prefix-renamed ones (`/SAP/1__SUPPLIER`), so one lookup per step needs no source parsing.
+  Path targets run `enforceBlockedDataSources` with `entry = false`: their own DCL is inactive
+  and must not trigger a nested ACM proof.
 - **Fixtures are real captures.** `tests/fixtures/xml/cds-dependency-graph-*.xml` came from live 750 /
   758 and the sanitized 816 graph supplied in #912; provenance is in the linked research.
   Do not hand-write graph XML for kind decisions.
