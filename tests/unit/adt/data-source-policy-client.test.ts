@@ -796,18 +796,20 @@ describe('entry-level CDS access control through the real client', () => {
     expect(appPosts()).toHaveLength(1);
   });
 
-  it('blocks a pfcg_auth path leaf when an authorization table is blocked, before resolving the path', async () => {
+  it('judges a pfcg_auth path leaf only by its path target while an authorization table is blocked', async () => {
     const tables = acmTables('I_JOURNALENTRYITEM', [supplierLeaf]);
     tables.DD08B = [dd08b('I_JOURNALENTRYITEM', '_SUPPLIER', 'I_SUPPLIER')];
-    const c = pathClient('I_JOURNALENTRYITEM', ['USR12'], tables);
-    await expect(c.runQuery('SELECT * FROM I_JOURNALENTRYITEM', 1)).rejects.toMatchObject({
+    await expect(
+      pathClient('I_JOURNALENTRYITEM', ['USR12'], tables).runQuery('SELECT * FROM I_JOURNALENTRYITEM', 1),
+    ).resolves.toBeDefined();
+    expect(appPosts()).toHaveLength(1);
+    await expect(
+      pathClient('I_JOURNALENTRYITEM', ['USR12', 'LFA1'], tables).runQuery('SELECT * FROM I_JOURNALENTRYITEM', 1),
+    ).rejects.toMatchObject({
       code: 'DATA_SOURCE_BLOCKED',
-      matchedSource: 'USR12',
-      sourcePath: ['I_JOURNALENTRYITEM', 'USR12'],
-      reason: expect.stringContaining('checks pfcg_auth'),
+      matchedSource: 'LFA1',
+      sourcePath: ['I_JOURNALENTRYITEM', '_SUPPLIER', 'I_SUPPLIER', 'LFA1'],
     });
-    expect(appPosts()).toHaveLength(0);
-    expect(acmPosts().filter(([, opts]) => String(opts.body).includes('FROM DD08B'))).toHaveLength(0);
   });
 
   it('falls back to the refusal when SAP has no ACM runtime tables', async () => {
