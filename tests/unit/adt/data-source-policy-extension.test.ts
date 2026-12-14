@@ -401,20 +401,6 @@ describe('CDS views with classic extend views', () => {
         reason: expect.stringMatching(/ZEXT_PROFITCENTERBASIC requires a complete response/),
       });
     });
-
-    it('when the extensions would exceed the shared active-source budget', async () => {
-      const world: World = {
-        ...PROFITCENTER,
-        extensions: Array.from({ length: 64 }, (_, i) => ({
-          name: `ZEXT_${i}`,
-          append: `ZEXTAPP${i}`,
-          text: `extend view I_ProfitCenter with ZEXT_${i} { cepc.prctr as ZZField${i} }`,
-        })),
-      };
-      await expect(enforce(world)).rejects.toMatchObject({
-        reason: expect.stringMatching(/inspection limit would be exceeded/),
-      });
-    });
   });
 
   describe('extension text', () => {
@@ -505,6 +491,80 @@ describe('CDS views with classic extend views', () => {
         reason: expect.stringMatching(reason),
       });
     });
+  });
+});
+
+describe('extension budget', () => {
+  const extensionsOf = (base: string, entity: string, count: number): Extension[] =>
+    Array.from({ length: count }, (_, i) => ({
+      name: `ZEXT_${base}_${i}`,
+      append: `ZEXTAPP${base}${i}`,
+      text: `extend view ${entity} with ZEXT_${base}_${i} { cepc.prctr as ZZField${i} }`,
+    }));
+
+  it('admits 64 extensions of one view, apart from the active DDLS source budget', async () => {
+    const world: World = { ...PROFITCENTER, extensions: extensionsOf('PC', 'I_ProfitCenter', 64) };
+    const b = backend(world);
+    await expect(enforce(world, ['USR02'], b)).resolves.toBeUndefined();
+    expect(b.readActiveDdlSource).toHaveBeenCalledWith('ZEXT_PC_63');
+  });
+
+  /** Views I_VIEW<letter> over CEPC, each with 64 extensions, resolved in one request. */
+  function views(letters: string[]) {
+    const xmlns = ' xmlns:abapsource="http://www.sap.com/adt/abapsource" xmlns:adtcore="http://www.sap.com/adt/core"';
+    const cepc =
+      '<abapsource:elementInfo adtcore:uri="/sap/bc/adt/ddic/tables/cepc" adtcore:type="TABL/DT" adtcore:name="CEPC"><abapsource:properties><abapsource:entry abapsource:key="TYPE">TABLE</abapsource:entry><abapsource:entry abapsource:key="RELATION">FROM</abapsource:entry><abapsource:entry abapsource:key="NODE_NAME">CEPC</abapsource:entry><abapsource:entry abapsource:key="DB_EXISTS">X</abapsource:entry><abapsource:entry abapsource:key="AC_STATE">NA</abapsource:entry></abapsource:properties></abapsource:elementInfo>';
+    const graph = (base: string, entity: string) =>
+      `<abapsource:elementInfo${xmlns} adtcore:uri="/sap/bc/adt/ddic/ddl/sources/${base.toLowerCase()}" adtcore:type="DDLS/DF" adtcore:name="${base}"><abapsource:properties><abapsource:entry abapsource:key="TYPE">CDS_VIEW</abapsource:entry><abapsource:entry abapsource:key="RELATION"></abapsource:entry><abapsource:entry abapsource:key="ENTITY_NAME">${entity}</abapsource:entry><abapsource:entry abapsource:key="NODE_NAME">${base.replace('_', '')}</abapsource:entry><abapsource:entry abapsource:key="DB_EXISTS">X</abapsource:entry><abapsource:entry abapsource:key="AC_STATE">NONE</abapsource:entry></abapsource:properties>${cepc}</abapsource:elementInfo>`;
+    const worlds: World[] = letters.map((letter) => {
+      const base = `I_VIEW${letter}`;
+      const entity = `I_View${letter}`;
+      return {
+        base,
+        graph: graph(base, entity),
+        sqlView: `IVIEW${letter}`,
+        sources: { [base]: `define view ${entity} as select from cepc { key cepc.prctr as ProfitCenter }` },
+        extensions: extensionsOf(base, entity, 64),
+        generated: ['CEPC'],
+      };
+    });
+    const rows: AcmTables = { DDLDEPENDENCY: [], DDDDLSRC: [], DD27S: [], DD26S: [] };
+    for (const world of worlds) {
+      for (const [table, list] of Object.entries(classicTables(world))) rows[table]!.push(...list);
+    }
+    Object.assign(rows, acmTables(worlds[0]!.base), { ACMRTHEADER: [] });
+    const b = backend(
+      {
+        ...worlds[0]!,
+        sources: Object.assign({}, ...worlds.map((world) => world.sources)),
+        extensions: worlds.flatMap((world) => world.extensions),
+      },
+      rows,
+    );
+    b.readDependencyGraph.mockImplementation(
+      async (path: string) => worlds.find((world) => path.includes(world.base))!.graph,
+    );
+    b.readActiveDdlMetadata.mockImplementation(async (name: string) => {
+      const link = worlds.some((world) => world.base === name)
+        ? `<atom:link rel="${EXTENDED_VIEW}" href="source/main#name=${name}"/>`
+        : '';
+      return `<ddl:ddlSource xmlns:ddl="http://www.sap.com/adt/ddic/ddlsources" xmlns:adtcore="http://www.sap.com/adt/core" xmlns:atom="http://www.w3.org/2005/Atom" adtcore:name="${name}" adtcore:type="DDLS/DF" adtcore:version="active">${link}</ddl:ddlSource>`;
+    });
+    return { bases: worlds.map((world) => world.base), b };
+  }
+
+  it('admits 128 extension texts over the views of one request', async () => {
+    const { bases, b } = views(['A', 'B']);
+    await expect(new DataSourceBlocklistGuard(['USR02'], b).enforceSources(bases)).resolves.toBeUndefined();
+    expect(b.readActiveDdlSource).toHaveBeenCalledWith('ZEXT_I_VIEWB_63');
+  });
+
+  it('refuses a request whose views have more than 128 extension texts', async () => {
+    const { bases, b } = views(['A', 'B', 'C']);
+    await expect(new DataSourceBlocklistGuard(['USR02'], b).enforceSources(bases)).rejects.toMatchObject(
+      refusal(/extension inspection limit would be exceeded/),
+    );
+    expect(b.readActiveDdlSource).not.toHaveBeenCalledWith('ZEXT_I_VIEWC_0');
   });
 });
 
