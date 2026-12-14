@@ -788,6 +788,26 @@ describe('entry-level CDS access control through the real client', () => {
     expect(supplierGraphs()).toHaveLength(2);
   });
 
+  it.each(['USRBF2', 'UST12'])('blocks a pfcg_auth entry condition when %s is blocked', async (table) => {
+    const [root, xml, nested] = shapes[0];
+    const c = dclClient(root, own(root, xml, nested), [table], acmTables(root));
+    await expect(c.runQuery(`SELECT * FROM ${root}`, 1)).rejects.toMatchObject({
+      code: 'DATA_SOURCE_BLOCKED',
+      matchedSource: table,
+      sourcePath: [root, table],
+      reason: expect.stringContaining('leaf 2'),
+    });
+    expect(appPosts()).toHaveLength(0);
+  });
+
+  it('allows an entry condition without pfcg_auth while authorization tables are blocked', async () => {
+    const [root, xml, nested] = shapes[0];
+    const literal = acmTables(root, [{ path: 'FIELDVIEW', op: '=', cond: "COMPANYCODE = '1000'" }]);
+    const c = dclClient(root, own(root, xml, nested), ['UST12', 'USR12'], literal);
+    await expect(c.runQuery(`SELECT * FROM ${root}`, 1)).resolves.toBeDefined();
+    expect(appPosts()).toHaveLength(1);
+  });
+
   it('falls back to the refusal when SAP has no ACM runtime tables', async () => {
     const [root, xml, nested] = shapes[0];
     const c = dclClient(root, own(root, xml, nested), ['USR02'], acmTables(root), 400);

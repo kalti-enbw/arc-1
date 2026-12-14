@@ -6,6 +6,7 @@ import { logger } from '../server/logger.js';
 import {
   type AccessControlPathTarget,
   AccessControlRuntimeError,
+  PFCG_AUTHORIZATION_SOURCES,
   proveAccessControlRuntime,
 } from './access-control-runtime.js';
 import type { SourceReadResult } from './client.js';
@@ -766,13 +767,32 @@ export class DataSourceBlocklistGuard {
     if (INTERNAL_DATA_OPERATIONS.access_control_lineage.sources.some((source) => blocked.has(source))) {
       throw refuse('a table the access-control proof reads is on the blocklist');
     }
+    // Strict lineage: pfcg_auth reads the caller's authorization data, so a blocked source behind it
+    // blocks the view whatever the leaf compares.
+    const authorization = PFCG_AUTHORIZATION_SOURCES.find((source) => blocked.has(source));
+    const onAuthorizationLeaf = authorization
+      ? (position: number) => {
+          throw new DataSourcePolicyError(
+            'DATA_SOURCE_BLOCKED',
+            graph.name,
+            [graph.name, authorization],
+            `access-control leaf ${position} of ${entity} checks pfcg_auth, which reads ${authorization} on the configured blocklist`,
+            { matchedSource: authorization },
+          );
+        }
+      : undefined;
     let targets: AccessControlPathTarget[];
     try {
-      targets = await proveAccessControlRuntime(entity, (sql, maxRows) => {
-        this.metadataRequests += 1;
-        return this.backend.readAccessControlRows(sql, maxRows);
-      });
+      targets = await proveAccessControlRuntime(
+        entity,
+        (sql, maxRows) => {
+          this.metadataRequests += 1;
+          return this.backend.readAccessControlRows(sql, maxRows);
+        },
+        onAuthorizationLeaf,
+      );
     } catch (error) {
+      if (error instanceof DataSourcePolicyError) throw error;
       throw refuse(error instanceof AccessControlRuntimeError ? error.message : safeLineageFailureReason(error));
     }
     for (const target of targets) {

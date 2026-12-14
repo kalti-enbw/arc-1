@@ -271,6 +271,10 @@ still checked against the list as for any view. Each access-controlled entry ent
 nine fixed reads to the decision, plus one catalog read per entity a path starts from and the
 lineage reads of each path target.
 
+A `pfcg_auth` leaf reads the caller's authorization data, held in the user buffer (`USRBF2`) and the
+user master (`USR04`, `UST04`, `USR10`, `UST10C`, `UST10S`, `USR12`, `UST12`). When any of these is on
+the list, an entry entity with such a leaf is refused with `DATA_SOURCE_BLOCKED`.
+
 ### Cost, and what this is not
 
 **Blocklist mode performs additional SAP metadata requests and is slower by design.** Each CDS node
