@@ -50,6 +50,8 @@ const INNER_ARITY: Record<string, (arity: number) => boolean> = {
 };
 const COMPARISONS = new Set(['=', '<>', '<', '<=', '>', '>=', '?=']);
 const CONSTANTS = new Set(['TRUE', 'FALSE', 'VOID']);
+/** COMP_OPER is CHAR10: SAP stores `IS NOT INITIAL` as `IS NOT INI` and `NOT BETWEEN` as `NOT BETWEE`. */
+const COMP_OPER_LENGTH = 10;
 const SESSION_VARIABLES = new Set([
   '$SESSION.USER',
   '$SESSION.SYSTEM_DATE',
@@ -321,7 +323,7 @@ function checkLeaf(entity: string, runtime: Row, definition: Row, position: numb
   const tokens = tokenize(text);
   const form = forms[pathType];
   const parsed = tokens && form ? parseLeaf(tokens, form, quantifier) : undefined;
-  if (!parsed || parsed.operator !== operator || parsed.aspect !== aspect) {
+  if (!parsed || parsed.operator.slice(0, COMP_OPER_LENGTH) !== operator || parsed.aspect !== aspect) {
     throw refuse(`${at} is not a whitelisted own-element, association-path or authorization condition`);
   }
   for (const steps of parsed.paths) {
