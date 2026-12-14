@@ -808,6 +808,20 @@ describe('entry-level CDS access control through the real client', () => {
     expect(appPosts()).toHaveLength(1);
   });
 
+  it('blocks a pfcg_auth path leaf when an authorization table is blocked, before resolving the path', async () => {
+    const tables = acmTables('I_JOURNALENTRYITEM', [supplierLeaf]);
+    tables.DD08B = [dd08b('I_JOURNALENTRYITEM', '_SUPPLIER', 'I_SUPPLIER')];
+    const c = pathClient('I_JOURNALENTRYITEM', ['USR12'], tables);
+    await expect(c.runQuery('SELECT * FROM I_JOURNALENTRYITEM', 1)).rejects.toMatchObject({
+      code: 'DATA_SOURCE_BLOCKED',
+      matchedSource: 'USR12',
+      sourcePath: ['I_JOURNALENTRYITEM', 'USR12'],
+      reason: expect.stringContaining('checks pfcg_auth'),
+    });
+    expect(appPosts()).toHaveLength(0);
+    expect(acmPosts().filter(([, opts]) => String(opts.body).includes('FROM DD08B'))).toHaveLength(0);
+  });
+
   it('falls back to the refusal when SAP has no ACM runtime tables', async () => {
     const [root, xml, nested] = shapes[0];
     const c = dclClient(root, own(root, xml, nested), ['USR02'], acmTables(root), 400);
