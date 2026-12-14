@@ -3,6 +3,7 @@
 import { randomBytes } from 'node:crypto';
 import { XMLParser } from 'fast-xml-parser';
 import { logger } from '../server/logger.js';
+import { AccessControlRuntimeError, proveAccessControlRuntime } from './access-control-runtime.js';
 import type { SourceReadResult } from './client.js';
 import {
   asciiTrim,
@@ -345,6 +346,8 @@ export interface DataSourcePolicyBackend {
   readDependencyGraph(path: string, accept: string): Promise<string>;
   readActiveDdlMetadata(name: string): Promise<string>;
   readActiveDdlSource(name: string): Promise<Pick<SourceReadResult, 'statusCode' | 'source'>>;
+  /** One fixed single-table TABLE_QUERY on an access-control runtime table. */
+  readAccessControlRows(sql: string, maxRows: number): Promise<{ columns: string[]; rows: Record<string, string>[] }>;
 }
 
 /** Request-scoped adapter from ADT metadata reads to the pure lineage evaluator. */
@@ -353,6 +356,8 @@ export class DataSourceBlocklistGuard {
   private metadataRequests = 0;
   private graphNodes = 0;
   private readonly inspectedDdlSources = new Map<string, string>();
+  /** Entry entities whose access control was proven in this request; never shared across requests. */
+  private readonly provenAccessControls = new Set<string>();
 
   constructor(
     private readonly blockedSources: string[],
@@ -641,12 +646,8 @@ export class DataSourceBlocklistGuard {
     // SAP applies only the access control of the entry entity read by ABAP SQL; a nested view's
     // access control is not evaluated (ABENCDS_ACCESS_CONTROL). Inherited conditions are copied into
     // the entry entity's own role. Its predicates can read association targets and aspect sources
-    // absent from SAP's SQL graph, so an access-controlled root cannot pass until that is proven.
-    if (graph.accessControlled) {
-      throw new DataSourceLineageError(
-        'CDS access-control predicate lineage of the entry entity is not proven by the SQL dependency graph',
-      );
-    }
+    // absent from SAP's SQL graph, so an access-controlled root passes only with a proven condition.
+    if (graph.accessControlled) await this.proveEntryAccessControl(graph);
     // The evaluator below already refuses an inactive database node before any data POST. Preserve
     // that more precise reason instead of reporting a conversion marker in an unusable view.
     const hasInactiveNode = (node: CdsDependencyNode): boolean =>
@@ -735,6 +736,32 @@ export class DataSourceBlocklistGuard {
       for (const child of node.children) await visit(child);
     };
     await visit(graph);
+  }
+
+  /**
+   * Admit an access-controlled entry entity only when its merged runtime condition reads nothing but
+   * its own elements, the session and the caller's authorizations. Any other outcome, including a
+   * blocked, missing (SAP_BASIS 750) or unreadable runtime table, keeps the access-control refusal.
+   */
+  private async proveEntryAccessControl(graph: CdsDependencyNode): Promise<void> {
+    const entity = graph.entityName;
+    const refuse = (detail: string) =>
+      new DataSourceLineageError(`CDS access-control predicate lineage of the entry entity is not proven: ${detail}`);
+    if (!entity) throw refuse('the graph root has no entity name');
+    if (this.provenAccessControls.has(entity)) return;
+    const blocked = new Set(this.blockedSources.map((name) => canonicalDataSourceName(name)));
+    if (INTERNAL_DATA_OPERATIONS.access_control_lineage.sources.some((source) => blocked.has(source))) {
+      throw refuse('an access-control runtime table is on the blocklist');
+    }
+    try {
+      await proveAccessControlRuntime(entity, (sql, maxRows) => {
+        this.metadataRequests += 1;
+        return this.backend.readAccessControlRows(sql, maxRows);
+      });
+    } catch (error) {
+      throw refuse(error instanceof AccessControlRuntimeError ? error.message : safeLineageFailureReason(error));
+    }
+    this.provenAccessControls.add(entity);
   }
 
   private async readCdsDependencyGraph(ddlSource: string): Promise<CdsDependencyNode> {

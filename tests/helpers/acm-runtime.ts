@@ -1,0 +1,131 @@
+/**
+ * In-memory ACM runtime tables for the data-source policy tests.
+ *
+ * Values follow the TABLE_QUERY shapes observed on SAP_BASIS 816: RAW16 ids as 32 hex digits (initial =
+ * 32 zeros), INT4 counts with a trailing blank, UTC TIMESTAMPL as `YYYYMMDDhhmmss.fffffff `, and
+ * logical rows with blank COMP_OPER/ASPECT_TYPE.
+ */
+
+export type AcmRow = Record<string, string>;
+export type AcmTables = Record<string, AcmRow[]>;
+
+/** One pre-order node: a logical operator with its arity, or a leaf condition. */
+export type AcmNode =
+  | { logic: string; arity: number }
+  | { path: string; aspect?: string; op: string; cond: string; conditionType?: string; quantifier?: string };
+
+const INITIAL = '0'.repeat(32);
+const id = (prefix: string, index: number) => `${prefix}${String(index).padStart(32 - prefix.length, '0')}`;
+export const ACM_HEADER_ID = id('AC23', 1);
+export const ACM_CHANGED_AT = '20230324070447.4863520 ';
+export const ACM_ROLE_CREATED_AT = '20230324070447.4562480 ';
+
+/** Whitelisted leaves of every allowed form under OR/AND/NOT/IF. */
+export const ALLOWED_TREE: AcmNode[] = [
+  { logic: 'OR', arity: 4 },
+  {
+    path: 'FIELDVIEW',
+    aspect: 'PFCG_AUTH',
+    op: '=',
+    cond: "( CONTROLLINGAREA, COSTCENTER ) = ASPECT PFCG_AUTH( K_CSKS, KOKRS, KOSTL, ACTVT = '03' )",
+  },
+  { logic: 'AND', arity: 4 },
+  { path: 'FIELDVIEW', op: '=', cond: "COMPANYCODE = '1000'" },
+  { path: 'NOVIEW', aspect: 'PFCG_AUTH', op: '=', cond: "( ) = ASPECT PFCG_AUTH( S_TCODE, TCD = 'SE16' )" },
+  { logic: 'NOT', arity: 1 },
+  { path: 'FIELDVIEW', op: 'IS NULL', cond: 'ADDRESSID IS NULL' },
+  { path: 'FIELDVIEW', aspect: 'USER', op: '=', cond: 'RESPONSIBLEUSER = ASPECT USER' },
+  { logic: 'IF', arity: 3 },
+  { path: 'FIELDVIEW', op: 'BETWEEN', cond: 'AMOUNT BETWEEN 20 AND 300' },
+  { path: 'FIELDVIEW', op: 'NOT LIKE', cond: "/SAP/1_RUNID NOT LIKE '_____P'" },
+  {
+    path: 'FIELDVIEW',
+    aspect: 'PFCG_AUTH',
+    op: '?=',
+    cond: "( AUTHGROUP ) ?= ASPECT PFCG_AUTH( B_GRP, BEGRU, ACTVT = '03' )",
+  },
+  { path: 'NOVIEW', op: 'VOID', cond: 'VOID' },
+];
+
+/** ACM runtime tables for `entity` with one current role and the given merged tree. */
+export function acmTables(entity: string, tree: AcmNode[] = ALLOWED_TREE): AcmTables {
+  const tables: AcmTables = {
+    ACMRTHEADER: [
+      {
+        ID: ACM_HEADER_ID,
+        ACM_RESOURCE: entity,
+        ACM_OPERATION: 'SELECT',
+        MASKING_ELEMENT: '',
+        FUNCTIONAL_GRANT: '',
+        ERRONEOUS_DCL_EXISTS: '',
+        CHANGED_AT: ACM_CHANGED_AT,
+      },
+    ],
+    ACMENTITYSTATUS: [{ ENTITY_NAME: entity, STATUS: '0 ', NAMETAB_STATUS: '11 ' }],
+    ACMRTCOND: [],
+    ACMDTCONDITION: [],
+    ACMACCONDITION: [],
+    ACMDCLMETADATAEN: [{ ARTIFACTNAME: entity, ENTITY_ID: entity }],
+    ACMDCLMETADATAIE: [],
+    ACMDCLMETADATAIN: [],
+    ACMROLE: [{ NAME: entity, SWITCHABLE: '', CREATED_AT: ACM_ROLE_CREATED_AT }],
+  };
+  tree.forEach((node, index) => {
+    const leaf = 'path' in node ? node : undefined;
+    tables.ACMRTCOND!.push({
+      RTHEADER_ID: ACM_HEADER_ID,
+      SEQUENCEPOS: `${index + 1} `,
+      LOGIC_OPER: leaf ? '' : (node as { logic: string }).logic,
+      ARITY: `${leaf ? 0 : (node as { arity: number }).arity} `,
+      CONDITION_TYPE: leaf?.conditionType ?? '',
+      QUANTIFIER: leaf?.quantifier ?? '',
+      DTCONDITION_ID: id('AC03', index + 1),
+      COMP_OPER: leaf?.op ?? '',
+      ASPECT_TYPE: leaf?.aspect ?? '',
+      ACCONDRTINH_ID: INITIAL,
+    });
+    tables.ACMDTCONDITION!.push({ ID: id('AC03', index + 1), ACCONDITION: leaf ? id('AC06', index + 1) : INITIAL });
+    if (!leaf) return;
+    tables.ACMACCONDITION!.push({
+      ID: id('AC06', index + 1),
+      ENTITY_ID: entity,
+      PATH_TYPE: leaf.path,
+      CONDITION_TYPE: leaf.conditionType ?? '',
+      ASPECT_TYPE: leaf.aspect ?? '',
+      COMP_OPER: leaf.op,
+      QUANTIFIER_CANON: leaf.quantifier ?? '',
+      COND_CANON: leaf.cond,
+    });
+  });
+  return tables;
+}
+
+/** Answer one fixed `SELECT cols FROM table WHERE field = | IN (...)` statement. */
+export function acmQuery(tables: AcmTables, sql: string): { columns: string[]; rows: AcmRow[] } {
+  const match = sql.replace(/\r?\n/g, ' ').match(/^SELECT (.+?) FROM (\S+) WHERE (\S+) (?:=|IN) (.+)$/);
+  if (!match) throw new Error(`unexpected ACM statement: ${sql}`);
+  const [, list, table, field, operand] = match as unknown as [string, string, string, string, string];
+  const columns = list.split(', ');
+  const values = [...operand.matchAll(/'((?:[^']|'')*)'/g)].map((value) => value[1]!.replaceAll("''", "'"));
+  const rows = (tables[table] ?? [])
+    .filter((row) => values.includes((row[field] ?? '').trim()))
+    .map((row) => Object.fromEntries(columns.map((column) => [column, row[column] ?? ''])));
+  return { columns, rows };
+}
+
+const escapeXml = (text: string) => text.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+
+/** The data-preview response SAP returns for `acmQuery`. */
+export function acmPreviewXml(result: { columns: string[]; rows: AcmRow[] }): string {
+  const columns = result.columns
+    .map(
+      (column) =>
+        `<dataPreview:columns><dataPreview:metadata dataPreview:name="${column}" dataPreview:type="C"/><dataPreview:dataSet>${result.rows
+          .map((row) =>
+            row[column] ? `<dataPreview:data>${escapeXml(row[column]!)}</dataPreview:data>` : '<dataPreview:data/>',
+          )
+          .join('')}</dataPreview:dataSet></dataPreview:columns>`,
+    )
+    .join('');
+  return `<?xml version="1.0" encoding="utf-8"?><dataPreview:tableData xmlns:dataPreview="http://www.sap.com/adt/dataPreview"><dataPreview:totalRows>${result.rows.length}</dataPreview:totalRows>${columns}</dataPreview:tableData>`;
+}

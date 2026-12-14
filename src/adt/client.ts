@@ -17,8 +17,7 @@
 import { getCurrentContext } from '../server/context.js';
 import { type ApiReleaseVisibility, parseApiReleaseState, setApiReleaseState } from './api-release.js';
 import { BSP_OBJECTS_PATH, bspContentPath, resolveBspNameAndPath } from './bsp-path.js';
-import type { AdtClientConfig } from './config.js';
-import { defaultAdtClientConfig } from './config.js';
+import { type AdtClientConfig, defaultAdtClientConfig } from './config.js';
 import { DataResponseBudget, DataResultScope } from './data-result-context.js';
 import { canonicalDataSourceName } from './data-source-name.js';
 import { CDS_DEPENDENCY_GRAPH_PATH, DataSourceBlocklistGuard, parseTableReplacement } from './data-source-policy.js';
@@ -1242,9 +1241,8 @@ export class AdtClient {
 
   // ─── Table Data Operations ─────────────────────────────────────────
 
-  /** A fresh guard per logical request; instrumentation never leaks between decisions. */
+  /** A fresh guard per logical request: no shared instrumentation, and metadata reads keep their own budget. */
   private dataSourceBlocklistGuard(budget: DataResponseBudget, signal?: AbortSignal): DataSourceBlocklistGuard {
-    // DDLS reads get their own per-request budget so policy metadata never shrinks the caller's result budget.
     const ddlBudget = new DataResponseBudget(this.maxDataPreviewResponseBytes, 'data-source-policy');
     return new DataSourceBlocklistGuard(this.safety.blockedDataSources, {
       searchObject: (name, maxResults) => this.searchObject(name, maxResults),
@@ -1264,6 +1262,10 @@ WHERE d~TABNAME = '${table}' AND d~AS4LOCAL = 'A'`;
       },
       readActiveDdlSource: (name) =>
         this.getDdls(name, { version: 'active', accept: 'text/plain', responseBudget: ddlBudget, signal }),
+      readAccessControlRows: async (sql, maxRows) => {
+        checkOperation(this.safety, OperationType.Query, 'ReadAccessControlRuntime');
+        return parseTableContents(await this.postFreestyleQuery(sql, maxRows, ddlBudget, signal));
+      },
       dependencyGraphAccept: () => this.http.discoveryAcceptFor(CDS_DEPENDENCY_GRAPH_PATH),
       readDependencyGraph: async (path, accept) => {
         checkOperation(this.safety, OperationType.Read, 'GetCdsDependencyGraph');
@@ -1308,13 +1310,11 @@ WHERE d~TABNAME = '${table}' AND d~AS4LOCAL = 'A'`;
     sqlFilter?: string,
   ): Promise<{ columns: string[]; rows: Record<string, string>[] }> {
     checkOperation(this.safety, OperationType.Query, 'GetTableContents');
-    // Canonicalize BEFORE authorizing and before building the URL so the name the policy checks is
-    // byte-for-byte the name SAP receives. This runs with the blocklist off too: identifier handling
-    // must not depend on policy state.
+    // Canonicalize BEFORE authorizing and before building the URL so the name the policy checks is byte-for-byte the
+    // name SAP receives. This runs with the blocklist off too: identifier handling must not depend on policy state.
     const source = canonicalDataSourceName(tableName, 'TABLE_CONTENTS table name');
     const rowLimit = clampPreviewRows(maxRows);
-    // Response memory is bounded per logical request (#739); the URL uses the canonical `source`
-    // so the name the policy authorized is byte-for-byte the name SAP receives.
+    // Response memory is bounded per logical request (#739); the URL uses the canonical `source`.
     return this.withDataResultScope(async (budget, signal) => {
       await this.dataSourceBlocklistGuard(budget, signal).enforceTableContents(source, sqlFilter);
       const result = parseTableContents(

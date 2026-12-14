@@ -26,6 +26,7 @@ describe('review #968: blocked sibling vs. failing table-entity proof', () => {
     const backend = {
       searchObject: vi.fn(async (name: string) => search(name)),
       readTableReplacement: vi.fn(async () => undefined),
+      readAccessControlRows: vi.fn(async () => ({ columns: [], rows: [] })),
       dependencyGraphAccept: () => undefined,
       readDependencyGraph: vi.fn(async () => graph),
       readActiveDdlMetadata: vi.fn(async () => {
