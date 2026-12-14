@@ -439,6 +439,10 @@ describe('CDS views with classic extend views', () => {
         `${header} { cast( cepc.prctr as abap.char( 10 ) preserving type ) as ZZD }`,
       ],
       ['a cast with decimals', `${header} { cast( amount as abap.dec( 13, 2 ) ) as ZZE }`],
+      [
+        'an enumeration annotation written as a literal',
+        `@AccessControl.personalData.blocking: #('TRANSACTIONAL_DATA')\n${header} { cepc.prctr as ZZA }`,
+      ],
       ['an association and a path element', `${header} ${association} { _CostCenter.CostCenter as ZZF, _CostCenter }`],
     ])('admits %s', async (_, text) => {
       await expect(enforce(withExtension(PROFITCENTER, text))).resolves.toBeUndefined();

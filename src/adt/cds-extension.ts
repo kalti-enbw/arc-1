@@ -163,7 +163,8 @@ async function readEntitySources(read: AccessControlRowReader, base: string): Pr
  */
 export function skipAnnotations(text: string, offset: number): number | null {
   const annotation = /\s*@\s*[A-Za-z_][\w/]*(?:\s*\.\s*[A-Za-z_][\w/]*)*(?:\s*:\s*)?/y;
-  const scalar = /(?:#[\w.]+|true\b|false\b|[+-]?\d+(?:\.\d+)?)/iy;
+  // An enumeration value can also be written as a literal, `#('VALUE')`, which the masking turns into `#(0 …)`.
+  const scalar = /(?:#\(\s*0\s*\)|#[\w.]+|true\b|false\b|[+-]?\d+(?:\.\d+)?)/iy;
   for (;;) {
     annotation.lastIndex = offset;
     const entry = annotation.exec(text);
