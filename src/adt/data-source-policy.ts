@@ -31,6 +31,8 @@ const MAX_DIRECT_SOURCES = 64;
 const MAX_REPLACEMENT_SOURCES = 256;
 const MAX_RESOLUTION_ROOTS = 64;
 const MAX_ACTIVE_DDL_SOURCES = 64;
+/** Extension texts read in one request, over all extended views; counted apart from the active DDLS sources. */
+const MAX_EXTENSION_SOURCES = 128;
 const MAX_ACTIVE_DDL_SOURCE_CHARS = 1_000_000;
 const EXTENDED_VIEW_REL = 'http://www.sap.com/adt/relations/ddic/ddl/extendedView';
 const IMPLICIT_DATA_IDENTIFIER = new RegExp(`\\b(?:${[...IMPLICIT_DATA_FUNCTIONS].join('|')})\\b`, 'i');
@@ -354,7 +356,7 @@ export class DataSourceBlocklistGuard {
   private metadataRequests = 0;
   private graphNodes = 0;
   private readonly inspectedDdlSources = new Map<string, string>();
-  /** Extend views read in this request; they share the active DDLS source budget. */
+  /** Extension texts read in this request; they have their own budget. */
   private readonly inspectedExtensions = new Set<string>();
   /** Base views whose extension proof is running; a source that leads back to one is a cycle. */
   private readonly provingExtensions = new Set<string>();
@@ -680,7 +682,7 @@ export class DataSourceBlocklistGuard {
           throw new DataSourceLineageError(`CDS graph did not prove a consistent entity for DDLS source ${source}`);
         }
         if (!inspected) {
-          if (this.inspectedDdlSources.size + this.inspectedExtensions.size >= MAX_ACTIVE_DDL_SOURCES) {
+          if (this.inspectedDdlSources.size >= MAX_ACTIVE_DDL_SOURCES) {
             throw new DataSourceLineageError('active DDLS source inspection limit exceeded');
           }
           this.metadataRequests += 1;
@@ -771,11 +773,11 @@ export class DataSourceBlocklistGuard {
         if (graphSources.has(source)) continue;
         await this.proveSideSource(base, [base], source, `extension source ${source}`, refuse);
       }
+      // Checked after the side sources, whose own proofs may read extensions of other views.
+      if (this.inspectedExtensions.size + extensions.length > MAX_EXTENSION_SOURCES) {
+        throw refuse('the extension inspection limit would be exceeded');
+      }
       for (const extension of extensions) {
-        // The base itself takes one more slot of the shared budget.
-        if (this.inspectedDdlSources.size + this.inspectedExtensions.size + 1 >= MAX_ACTIVE_DDL_SOURCES) {
-          throw refuse('the active DDLS source inspection limit would be exceeded');
-        }
         this.inspectedExtensions.add(extension);
         const executable = await this.readExecutableDdl(extension);
         checkExtensionGrammar(executable, base, extension, kind);
