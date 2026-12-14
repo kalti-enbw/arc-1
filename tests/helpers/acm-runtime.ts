@@ -3,7 +3,7 @@
  *
  * Values follow the TABLE_QUERY shapes observed on SAP_BASIS 816: RAW16 ids as 32 hex digits (initial =
  * 32 zeros), INT4 counts with a trailing blank, UTC TIMESTAMPL as `YYYYMMDDhhmmss.fffffff `, and
- * logical rows with blank COMP_OPER/ASPECT_TYPE.
+ * logical rows with blank COMP_OPER/ASPECT_TYPE, COMP_OPER cut to its ten characters.
  */
 
 export type AcmRow = Record<string, string>;
@@ -80,7 +80,7 @@ export function acmTables(entity: string, tree: AcmNode[] = ALLOWED_TREE): AcmTa
       CONDITION_TYPE: leaf?.conditionType ?? '',
       QUANTIFIER: leaf?.quantifier ?? '',
       DTCONDITION_ID: id('AC03', index + 1),
-      COMP_OPER: leaf?.op ?? '',
+      COMP_OPER: leaf?.op.slice(0, 10) ?? '',
       ASPECT_TYPE: leaf?.aspect ?? '',
       ACCONDRTINH_ID: INITIAL,
     });
@@ -92,7 +92,7 @@ export function acmTables(entity: string, tree: AcmNode[] = ALLOWED_TREE): AcmTa
       PATH_TYPE: leaf.path,
       CONDITION_TYPE: leaf.conditionType ?? '',
       ASPECT_TYPE: leaf.aspect ?? '',
-      COMP_OPER: leaf.op,
+      COMP_OPER: leaf.op.slice(0, 10),
       QUANTIFIER_CANON: leaf.quantifier ?? '',
       COND_CANON: leaf.cond,
     });
