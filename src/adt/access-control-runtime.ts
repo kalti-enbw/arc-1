@@ -51,7 +51,14 @@ const SESSION_VARIABLES = new Set([
 ]);
 const KEYWORDS = new Set(['ASPECT', 'IS', 'NOT', 'NULL', 'INITIAL', 'LIKE', 'BETWEEN', 'AND', 'OR', 'BYPASS', 'WHEN']);
 /** Markers of a condition that reads configuration, parameters or another entity. */
-const REFUSED_MARKERS = ['=>', 'PFCG_MAPPING', '$PARAMETERS', 'SCENARIO', '.#'];
+const REFUSED_MARKERS = ['=>', 'PFCG_MAPPING', '$PARAMETERS', '.#'];
+/**
+ * A DCL function that SAP evaluates to true or false before the statement runs, from the switch,
+ * toggle or SACF state of the system or from the entity's own metadata; it reads no table of the
+ * statement. Only SACF_CHECK_IN_USE takes an object.
+ */
+const STATE_FUNCTION =
+  /^(?<name>TOGGLE_RUNTIME_STATE|SWITCH_RUNTIME_STATE|SACF_CHECK_IN_USE|OPTIONAL_ELEMENT_EXISTS)\s*\(\s*NAME\s*=>\s*[A-Z0-9_/]{1,40}(?<object>\s*,\s*OBJECT\s*=>\s*[A-Z0-9_/]{1,40})?\s*\)\s+IS\s+(?<negated>NOT\s+)?INITIAL$/;
 
 type Row = Record<string, string>;
 type Token = { kind: 'literal' | 'number' | 'session' | 'word' | 'symbol'; text: string };
@@ -157,9 +164,11 @@ function parseLeaf(tokens: Token[], ownElement: boolean): { operator: string; as
   };
   const element = () => (peek()?.kind === 'word' && !KEYWORDS.has(peek()!.text) ? take('word') : undefined);
   const scalar = () => take('literal') ?? take('number');
-  // ASPECT PFCG_AUTH( object {, field [= 'value']} ) without mapping, scenario or other options.
+  // ASPECT PFCG_AUTH( object [IN SCENARIO name] {, field [= 'value']} ) without mapping or other
+  // options. An SACF scenario only switches the caller's authorization check on or off.
   const pfcgAuth = (): boolean => {
     if (!take('word', 'ASPECT') || !take('word', 'PFCG_AUTH') || !take('symbol', '(') || !take('word')) return false;
+    if (take('word', 'IN') && !(take('word', 'SCENARIO') && (take('word') ?? take('literal')))) return false;
     while (take('symbol', ',')) {
       if (!element()) return false;
       if (take('symbol', '=') && !take('literal')) return false;
@@ -218,8 +227,21 @@ function checkLeaf(entity: string, runtime: Row, definition: Row, position: numb
   }
   if (pathType === 'PATHVIEW') throw refuse(`${at} follows an association path`);
   if (aspect === 'GENERIC') throw refuse(`${at} uses a user-defined aspect`);
+  const state = STATE_FUNCTION.exec(text)?.groups;
+  if (state) {
+    const checked = `IS ${state.negated ? 'NOT ' : ''}INITIAL`.slice(0, COMP_OPER_LENGTH);
+    if (
+      pathType !== 'FIELDVIEW' ||
+      aspect ||
+      checked !== operator ||
+      (state.object && state.name !== 'SACF_CHECK_IN_USE')
+    ) {
+      throw refuse(`${at} is not a whitelisted system-state function`);
+    }
+    return;
+  }
   if (REFUSED_MARKERS.some((marker) => text.includes(marker))) {
-    throw refuse(`${at} uses a function, mapping, parameter, scenario or enumeration`);
+    throw refuse(`${at} uses a function, mapping, parameter or enumeration`);
   }
   if (pathType === 'NOVIEW' && CONSTANTS.has(operator) && text === operator && aspect === '') return;
   const tokens = tokenize(text);
