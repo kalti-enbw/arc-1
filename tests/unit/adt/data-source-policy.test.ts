@@ -560,6 +560,44 @@ describe('merged access-control runtime condition of an entry entity', () => {
   });
 
   it.each([
+    ['a toggle state', 'TOGGLE_RUNTIME_STATE( NAME => BUPA_DATA_CONTROLLER ) IS NOT INITIAL', 'IS NOT INITIAL'],
+    ['a switch state', 'SWITCH_RUNTIME_STATE( NAME => EPPM_ENTERPRISE_PROJECT_AUTH ) IS INITIAL', 'IS INITIAL'],
+    ['an SACF check', 'SACF_CHECK_IN_USE( NAME => SIT2_TYPE, OBJECT => S_SITNTYPE ) IS NOT INITIAL', 'IS NOT INITIAL'],
+    ['an optional element', 'OPTIONAL_ELEMENT_EXISTS( NAME => _TOSELFOPTIONALFALSE ) IS NOT INITIAL', 'IS NOT INITIAL'],
+  ] as const)('admits %s, which SAP evaluates from the system state', async (_, cond, op) => {
+    await expect(prove(withLeaf({ path: 'FIELDVIEW', op, cond })).run).resolves.toEqual([]);
+  });
+
+  it.each([
+    [
+      'an own element',
+      'FIELDVIEW',
+      "( ABAPLANGUAGEVERSION ) = ASPECT PFCG_AUTH( S_ABPLNGVS IN SCENARIO ABAP_LANGUAGE_VERSION, ABP_LNG_VS, ACTVT = '03' )",
+      '=',
+    ],
+    ['the caller only', 'NOVIEW', "( ) = ASPECT PFCG_AUTH( B_BUPA_CRS IN SCENARIO FSBP_RATINGS, ACTVT = '03' )", '='],
+    [
+      'a quoted scenario name',
+      'FIELDVIEW',
+      "( WAREHOUSE ) = ASPECT PFCG_AUTH( S_X IN SCENARIO '/SCWM/WHSE_ACTIVITY_CHECK', LGNUM, ACTVT = 'F4' )",
+      '=',
+    ],
+    [
+      'a date range',
+      'FIELDVIEW',
+      "( BILLINGDOCUMENTDATE ) ?= ASPECT PFCG_AUTH( S_BRWS_TIM IN SCENARIO EXTERNAL_AUDIT, DATE, DOBJ = '/SAIS/ACC_DOC' )",
+      '?=',
+    ],
+  ] as const)('admits an SACF scenario on %s', async (_, path, cond, op) => {
+    await expect(prove(withLeaf({ path, aspect: 'PFCG_AUTH', op, cond })).run).resolves.toEqual([]);
+  });
+
+  it('admits an element whose name contains SCENARIO', async () => {
+    const leaf: AcmNode = { path: 'FIELDVIEW', op: '=', cond: "VALIDATIONSCENARIOID = 'FINCS'" };
+    await expect(prove(withLeaf(leaf)).run).resolves.toEqual([]);
+  });
+
+  it.each([
     [
       'a user-defined aspect',
       '( RESPONSIBLE ) = ASPECT USER_BUSINESS_PARTNER_NUMBER',
@@ -579,8 +617,32 @@ describe('merged access-control runtime condition of an entry entity', () => {
       /function/,
     ],
     [
-      'a system-state function',
+      'a system-state function with an object it does not take',
+      'TOGGLE_RUNTIME_STATE( NAME => BUPA_CHECK, OBJECT => S_X ) IS NOT INITIAL',
+      { op: 'IS NOT INITIAL' },
+      /system-state function/,
+    ],
+    [
+      'a system-state function off an own element',
       'TOGGLE_RUNTIME_STATE( NAME => BUPA_CHECK ) IS NOT INITIAL',
+      { path: 'NOVIEW', op: 'IS NOT INITIAL' },
+      /system-state function/,
+    ],
+    [
+      'a system-state function whose operator differs from the text',
+      'SWITCH_RUNTIME_STATE( NAME => EPPM_AUTH ) IS INITIAL',
+      { op: 'IS NOT INITIAL' },
+      /system-state function/,
+    ],
+    [
+      'a system-state function compared with a literal',
+      "TOGGLE_RUNTIME_STATE( NAME => BUPA_CHECK ) = 'X'",
+      {},
+      /function/,
+    ],
+    [
+      'a context-node function',
+      'CONTEXT_NODE_EXISTS( NAME => SOME_NODE ) IS NOT INITIAL',
       { op: 'IS NOT INITIAL' },
       /function/,
     ],
@@ -591,10 +653,22 @@ describe('merged access-control runtime condition of an entry entity', () => {
       /parameter/,
     ],
     [
-      'an SACF scenario',
-      '( BUKRS ) = ASPECT PFCG_AUTH( F_X, BUKRS IN SCENARIO S_Y )',
+      'a scenario clause without a scenario',
+      '( BUKRS ) = ASPECT PFCG_AUTH( F_X IN SCENARIO, BUKRS )',
       { aspect: 'PFCG_AUTH' },
-      /scenario/,
+      /not a whitelisted/,
+    ],
+    [
+      'IN without SCENARIO',
+      '( BUKRS ) = ASPECT PFCG_AUTH( F_X IN S_Y, BUKRS )',
+      { aspect: 'PFCG_AUTH' },
+      /not a whitelisted/,
+    ],
+    [
+      'a scenario together with a PFCG mapping',
+      "( { PARTNER } ) = ASPECT PFCG_AUTH( B_X IN SCENARIO S_Y, PFCG_MAPPING = I_BPAUTH, ACTVT = '03' )",
+      { aspect: 'PFCG_AUTH' },
+      /mapping/,
     ],
     ['an enumeration constant', 'STATUS = #ZSTATUS.#ACTIVE', {}, /enumeration/],
     [
@@ -771,6 +845,17 @@ describe('merged access-control runtime condition of an entry entity', () => {
         ),
         [dd08b(E, '_SERVICEDOCUMENT', 'I_SRVCDOCBYDOCUMENTTYPE', 'W')],
         [{ path: '_SERVICEDOCUMENT', entity: 'I_SRVCDOCBYDOCUMENTTYPE' }],
+      ],
+      [
+        'a path checked in an SACF scenario',
+        path(
+          "( _TYPE.SITNANCHOROBJECTSOT ) = ASPECT PFCG_AUTH( S_SITNTYPE IN SCENARIO SIT2_TYPE, SITAOSOT, ACTVT = '03' )",
+          {
+            aspect: 'PFCG_AUTH',
+          },
+        ),
+        [dd08b(E, '_TYPE', 'I_SITNTYPE')],
+        [{ path: '_TYPE', entity: 'I_SITNTYPE' }],
       ],
       [
         'a path compared with the user aspect',
