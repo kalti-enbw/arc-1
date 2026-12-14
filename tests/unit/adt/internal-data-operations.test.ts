@@ -38,6 +38,7 @@ describe('internal data-operation registry', () => {
       'ACMRTCOND',
       'ACMRTHEADER',
       'DD02L',
+      'DD08B',
       'DDLDEPENDENCY',
       'SEOMETAREL',
       'STXH',

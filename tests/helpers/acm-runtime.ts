@@ -100,15 +100,33 @@ export function acmTables(entity: string, tree: AcmNode[] = ALLOWED_TREE): AcmTa
   return tables;
 }
 
-/** Answer one fixed `SELECT cols FROM table WHERE field = | IN (...)` statement. */
+/**
+ * One active association catalog (DD08B) row as TABLE_QUERY returns it on 816: `source.name` leads
+ * to `target` of kind B (CDS entity), W (view entity), R (projection) or T (table).
+ */
+export const dd08b = (source: string, name: string, target: string, kind = 'B'): AcmRow => ({
+  STRUCOBJN: source,
+  NODENAME: '.NODE1',
+  ASSOCIATIONNAME: name,
+  AS4LOCAL: 'A',
+  STRUCOBJN_T: target,
+  TYPEKIND_T: kind,
+});
+
+/** Answer one fixed `SELECT cols FROM table WHERE field = | IN (...) [AND ...]` statement. */
 export function acmQuery(tables: AcmTables, sql: string): { columns: string[]; rows: AcmRow[] } {
-  const match = sql.replace(/\r?\n/g, ' ').match(/^SELECT (.+?) FROM (\S+) WHERE (\S+) (?:=|IN) (.+)$/);
+  const match = sql.replace(/\r?\n/g, ' ').match(/^SELECT (.+?) FROM (\S+) WHERE (.+)$/);
   if (!match) throw new Error(`unexpected ACM statement: ${sql}`);
-  const [, list, table, field, operand] = match as unknown as [string, string, string, string, string];
+  const [, list, table, where] = match as unknown as [string, string, string, string];
+  const filters = where.split(/ AND (?=[A-Z_0-9]+ (?:=|IN) )/).map((clause) => {
+    const filter = clause.match(/^(\S+) (?:=|IN) (.+)$/);
+    if (!filter) throw new Error(`unexpected ACM filter: ${clause}`);
+    const values = [...filter[2]!.matchAll(/'((?:[^']|'')*)'/g)].map((value) => value[1]!.replaceAll("''", "'"));
+    return { field: filter[1]!, values };
+  });
   const columns = list.split(', ');
-  const values = [...operand.matchAll(/'((?:[^']|'')*)'/g)].map((value) => value[1]!.replaceAll("''", "'"));
   const rows = (tables[table] ?? [])
-    .filter((row) => values.includes((row[field] ?? '').trim()))
+    .filter((row) => filters.every(({ field, values }) => values.includes((row[field] ?? '').trim())))
     .map((row) => Object.fromEntries(columns.map((column) => [column, row[column] ?? ''])));
   return { columns, rows };
 }
