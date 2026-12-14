@@ -326,8 +326,8 @@ data-preview gate:
   plain condition, and an element list of `field`, `alias.field`, `_assoc.field`, `_assoc` and
   `cast( … )` entries, optionally renamed with `as`.
 
-Extensions share the budget of 64 active DDLS sources per request with the CDS nodes. Anything
-else keeps the refusal: extensions of both kinds on one view, `union`, joins, `where`, `case`,
+One request reads at most 128 extension texts over all extended views, counted apart from the 64
+active DDLS sources of the CDS nodes. Anything else keeps the refusal: extensions of both kinds on one view, `union`, joins, `where`, `case`,
 parameters, `$session` elements, functions other than `cast`, a missing or unreadable catalog table,
 or a catalog table on the blocklist.
 
