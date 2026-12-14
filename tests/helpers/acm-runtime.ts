@@ -69,6 +69,8 @@ export function acmTables(entity: string, tree: AcmNode[] = ALLOWED_TREE): AcmTa
     ACMDCLMETADATAIE: [],
     ACMDCLMETADATAIN: [],
     ACMROLE: [{ NAME: entity, SWITCHABLE: '', CREATED_AT: ACM_ROLE_CREATED_AT }],
+    ACMPFCGMAPPING: [],
+    ACMAGGREGATE: [],
   };
   tree.forEach((node, index) => {
     const leaf = 'path' in node ? node : undefined;
@@ -95,6 +97,7 @@ export function acmTables(entity: string, tree: AcmNode[] = ALLOWED_TREE): AcmTa
       COMP_OPER: leaf.op.slice(0, 10),
       QUANTIFIER_CANON: leaf.quantifier ?? '',
       COND_CANON: leaf.cond,
+      COND_CANON_EXTUSE: '',
     });
   });
   return tables;
@@ -146,4 +149,30 @@ export function acmPreviewXml(result: { columns: string[]; rows: AcmRow[] }): st
     )
     .join('');
   return `<?xml version="1.0" encoding="utf-8"?><dataPreview:tableData xmlns:dataPreview="http://www.sap.com/adt/dataPreview"><dataPreview:totalRows>${result.rows.length}</dataPreview:totalRows>${columns}</dataPreview:tableData>`;
+}
+
+/** Mapping policies as SAP stores them on 816: one aggregate per policy, created before the header. */
+export const ACM_POLICY_CREATED_AT = '20230324070159.4999740 ';
+export function addPfcgMapping(
+  tables: AcmTables,
+  name: string,
+  object: string,
+  source: string,
+  overrides: AcmRow = {},
+  createdAt = ACM_POLICY_CREATED_AT,
+): void {
+  const index = (tables.ACMPFCGMAPPING ??= []).length + 1;
+  const parent = id('AC0A', index);
+  tables.ACMPFCGMAPPING.push({
+    ID: id('AC09', index),
+    PARENT_ID: parent,
+    PARENT_TYPE: 'AGGREGATE',
+    NAME: name,
+    AUTH_OBJECT: object,
+    SACF_SCENARIO: '',
+    MAPPING_VIEW_ENTITYNAME: '',
+    DATASOURCE_NAME: source,
+    ...overrides,
+  });
+  (tables.ACMAGGREGATE ??= []).push({ ID: parent, CREATED_AT: createdAt });
 }

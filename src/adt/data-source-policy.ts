@@ -816,8 +816,8 @@ export class DataSourceBlocklistGuard {
 
   /**
    * Admit an access-controlled entry entity only when its merged runtime condition reads nothing but
-   * its own elements, the session, the caller's authorizations and association targets whose SQL
-   * lineage passes like any direct source. Any other outcome, including a blocked, missing
+   * its own elements, the session, the caller's authorizations, and association targets and PFCG
+   * mapping data sources whose SQL lineage passes like any direct source. Any other outcome, including a blocked, missing
    * (SAP_BASIS 750) or unreadable runtime table, keeps the access-control refusal.
    */
   private async proveEntryAccessControl(graph: CdsDependencyNode): Promise<void> {
@@ -844,7 +844,9 @@ export class DataSourceBlocklistGuard {
         graph.name,
         [graph.name, target.path],
         target.entity,
-        `association path ${target.path} reads ${target.entity}`,
+        target.mapping
+          ? `PFCG mapping ${target.path} reads ${target.entity}`
+          : `association path ${target.path} reads ${target.entity}`,
         refuse,
       );
     }
