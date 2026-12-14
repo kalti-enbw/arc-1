@@ -3,7 +3,11 @@
 import { randomBytes } from 'node:crypto';
 import { XMLParser } from 'fast-xml-parser';
 import { logger } from '../server/logger.js';
-import { AccessControlRuntimeError, proveAccessControlRuntime } from './access-control-runtime.js';
+import {
+  AccessControlRuntimeError,
+  PFCG_AUTHORIZATION_SOURCES,
+  proveAccessControlRuntime,
+} from './access-control-runtime.js';
 import type { SourceReadResult } from './client.js';
 import {
   asciiTrim,
@@ -753,12 +757,31 @@ export class DataSourceBlocklistGuard {
     if (INTERNAL_DATA_OPERATIONS.access_control_lineage.sources.some((source) => blocked.has(source))) {
       throw refuse('an access-control runtime table is on the blocklist');
     }
+    // Strict lineage: pfcg_auth reads the caller's authorization data, so a blocked source behind it
+    // blocks the view whatever the leaf compares.
+    const authorization = PFCG_AUTHORIZATION_SOURCES.find((source) => blocked.has(source));
+    const onAuthorizationLeaf = authorization
+      ? (position: number) => {
+          throw new DataSourcePolicyError(
+            'DATA_SOURCE_BLOCKED',
+            graph.name,
+            [graph.name, authorization],
+            `access-control leaf ${position} of ${entity} checks pfcg_auth, which reads ${authorization} on the configured blocklist`,
+            { matchedSource: authorization },
+          );
+        }
+      : undefined;
     try {
-      await proveAccessControlRuntime(entity, (sql, maxRows) => {
-        this.metadataRequests += 1;
-        return this.backend.readAccessControlRows(sql, maxRows);
-      });
+      await proveAccessControlRuntime(
+        entity,
+        (sql, maxRows) => {
+          this.metadataRequests += 1;
+          return this.backend.readAccessControlRows(sql, maxRows);
+        },
+        onAuthorizationLeaf,
+      );
     } catch (error) {
+      if (error instanceof DataSourcePolicyError) throw error;
       throw refuse(error instanceof AccessControlRuntimeError ? error.message : safeLineageFailureReason(error));
     }
     this.provenAccessControls.add(entity);

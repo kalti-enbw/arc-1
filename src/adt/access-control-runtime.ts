@@ -18,6 +18,15 @@ export type AccessControlRowReader = (
   maxRows: number,
 ) => Promise<{ columns: string[]; rows: Record<string, string>[] }>;
 
+/**
+ * Sources behind the caller authorization that `aspect pfcg_auth` evaluates. The check reads the
+ * user buffer (`USRBF2`), which SAP fills from the user master: assigned profiles (`USR04`, `UST04`),
+ * profile headers and their expansion into composite and single profiles (`USR10`, `UST10C`,
+ * `UST10S`) and authorization values (`USR12`, `UST12`). Role tables such as `AGR_1251` and
+ * `AGR_USERS` are design-time sources of generated profiles and are not read by the check.
+ */
+export const PFCG_AUTHORIZATION_SOURCES = ['USRBF2', 'USR04', 'UST04', 'USR10', 'UST10C', 'UST10S', 'USR12', 'UST12'];
+
 /** Any refusal; the caller falls back to the access-control refusal. */
 export class AccessControlRuntimeError extends Error {
   constructor(message: string) {
@@ -313,8 +322,13 @@ async function contributingRoles(read: AccessControlRowReader, entity: string): 
 /**
  * Throw AccessControlRuntimeError unless the merged runtime condition of `entity` is current and
  * whitelisted. Read failures propagate unchanged; the caller treats them as unresolved too.
+ * `onAuthorizationLeaf` sees every pfcg_auth leaf before the leaf shapes are checked and may throw.
  */
-export async function proveAccessControlRuntime(entity: string, read: AccessControlRowReader): Promise<void> {
+export async function proveAccessControlRuntime(
+  entity: string,
+  read: AccessControlRowReader,
+  onAuthorizationLeaf?: (position: number) => void,
+): Promise<void> {
   if (!ARTIFACT_NAME.test(entity)) throw refuse('entry entity name is not a runtime resource name');
   const headers = await select(
     read,
@@ -398,11 +412,19 @@ export async function proveAccessControlRuntime(entity: string, read: AccessCont
   for (const row of await selectIn(read, 'ACMACCONDITION', columns, 'ID', conditionIds)) {
     definitions.set(runtimeId(row, 'ID'), row);
   }
-  for (const leaf of leaves) {
+  const checked = leaves.map((leaf) => {
     const definition = definitions.get(designs.get(runtimeId(leaf, 'DTCONDITION_ID'))!);
     if (!definition) throw refuse('a runtime leaf has no access condition');
-    checkLeaf(entity, leaf, definition, count(leaf, 'SEQUENCEPOS'));
+    return { leaf, definition, position: count(leaf, 'SEQUENCEPOS') };
+  });
+  // A pfcg_auth leaf of any shape reads the caller's authorization data; report it before shape checks.
+  for (const { leaf, definition, position } of checked) {
+    const aspects = [value(leaf, 'ASPECT_TYPE'), value(definition, 'ASPECT_TYPE')];
+    if (aspects.includes('PFCG_AUTH') || value(definition, 'COND_CANON').toUpperCase().includes('PFCG_AUTH')) {
+      onAuthorizationLeaf?.(position);
+    }
   }
+  for (const { leaf, definition, position } of checked) checkLeaf(entity, leaf, definition, position);
 
   const roles = await contributingRoles(read, entity);
   const found = new Set<string>();

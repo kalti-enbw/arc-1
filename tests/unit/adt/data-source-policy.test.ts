@@ -675,6 +675,31 @@ describe('merged access-control runtime condition of an entry entity', () => {
     await refusal(tables, reason);
   });
 
+  it('reports every pfcg_auth leaf, path leaves included, before checking leaf shapes', async () => {
+    const seen: number[] = [];
+    const tables = acmTables(E);
+    await proveAccessControlRuntime(
+      E,
+      async (sql) => acmQuery(tables, sql),
+      (position) => seen.push(position),
+    );
+    expect(seen).toEqual([2, 5, 12]);
+    const path = withLeaf({
+      path: 'PATHVIEW',
+      aspect: 'PFCG_AUTH',
+      op: '?=',
+      cond: '( _SUPPLIER.AUTHGROUP ) ?= ASPECT PFCG_AUTH( F_X, BRGRU )',
+    });
+    const blocked = proveAccessControlRuntime(
+      E,
+      async (sql) => acmQuery(path, sql),
+      (position) => {
+        if (position === 3) throw new Error('blocked authorization source');
+      },
+    );
+    await expect(blocked).rejects.toThrow('blocked authorization source');
+  });
+
   it('accepts a header generated in the same instant as its role', async () => {
     const tables = acmTables(E);
     tables.ACMROLE![0]!.CREATED_AT = ACM_CHANGED_AT;
