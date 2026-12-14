@@ -358,11 +358,12 @@ keep unknown kinds fail-closed.
 
 **Remaining gap.** The active blocklist admits a CDS view whose entry entity has an access control
 only when the merged ACM runtime condition (816) reads nothing but the entity's own elements, the
-session and the caller's authorizations. It still refuses association paths (`PATHVIEW`), user-defined
-aspects, `pfcg_mapping`, DCL functions such as `custom_configuration_values` or
-`toggle_runtime_state`, quantifiers, parameters, SACF scenarios and runtime inheritance, because
-their sources are absent from SAP's SQL dependency graph and can expose a blocked source through
-result-row presence. Path conditions alone refuse many released views.
+session and the caller's authorizations. SACF scenarios and the system-state functions
+(`toggle_runtime_state`, `switch_runtime_state`, `sacf_check_in_use`, `optional_element_exists`) are
+admitted because they read no source of the statement. It still refuses association paths
+(`PATHVIEW`), user-defined aspects, `pfcg_mapping`, `custom_configuration_values`, quantifiers,
+parameters and runtime inheritance, because their sources are absent from SAP's SQL dependency graph
+and can expose a blocked source through result-row presence. Path conditions alone refuse many released views.
 
 **Resume with.** Resolve a `PATHVIEW` head through the entry entity's own associations (also
 multi-level and prefix-renamed), run the graph check on each target and refuse any blocked hit;

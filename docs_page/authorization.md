@@ -193,7 +193,7 @@ While the list is active, these are refused rather than guessed at:
 - `SELECT SINGLE`, caller-supplied `INTO`/`APPENDING`, multiple statements, DML;
 - CDS table functions — live SAP does not expose their AMDP `USING` lineage in the graph;
 - CDS views whose entry entity has an access control that reads another entity or configuration —
-  association paths, user-defined aspects, PFCG mappings and DCL functions read sources that the SQL
+  association paths, user-defined aspects, PFCG mappings and configuration functions read sources that the SQL
   dependency graph omits ([COMPAT-27](roadmap.md#compat-27)). SAP does not evaluate the access
   controls of nested views, so those do not refuse the request;
 - CDS views with active view extensions — the SQL graph does not prove all extension sources
@@ -243,13 +243,20 @@ when:
 - every inner node is `AND`, `OR`, `NOT` or `IF`;
 - every leaf compares an element of the entity itself with a literal, a number, `$session.user`,
   `$session.system_date`, `$session.user_timezone`, `$session.user_date`, `aspect user` or
-  `aspect pfcg_auth( … )` without mapping or scenario; or checks only the caller's authorization
-  (`( ) = aspect pfcg_auth( … )`); or is `true`, `false` or `void`;
+  `aspect pfcg_auth( … )` without mapping; or checks only the caller's authorization
+  (`( ) = aspect pfcg_auth( … )`); or is `true`, `false` or `void`. The authorization object of
+  `aspect pfcg_auth` may name an SACF scenario (`object in scenario name`), which only switches the
+  caller's authorization check;
+- a leaf may instead test `toggle_runtime_state( name => … )`, `switch_runtime_state( name => … )`,
+  `sacf_check_in_use( name => … [, object => …] )` or `optional_element_exists( name => … )` with
+  `is [not] initial`. SAP evaluates these from the switch, toggle and SACF state of the system or
+  from the entity's own metadata before the statement runs; they add no source to it;
 - the header is not older than any contributing role, found through the entity's roles and their
   inheritance (`ACMDCLMETADATAEN`/`IE`/`IN`, `ACMROLE`, UTC timestamps, no tolerance).
 
-Anything else keeps the refusal: association paths, user-defined aspects, PFCG mappings, DCL
-functions, `all`/`exists` quantifiers, `$parameters`, SACF scenarios, enumeration constants,
+Anything else keeps the refusal: association paths, user-defined aspects, PFCG mappings, other
+DCL functions such as `custom_configuration_values` or the context-node functions, `all`/`exists`
+quantifiers, `$parameters`, enumeration constants,
 runtime inheritance, hierarchy and exception operators, switchable roles, an inheritance cycle or
 more than 10 inheritance levels, and any unknown value or shape. A missing, stale or unreadable
 runtime condition refuses as before, as does a system without these tables. The graph's SQL sources
