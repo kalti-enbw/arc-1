@@ -382,16 +382,16 @@ same lineage check on each and refuse any blocked hit. Keep unknown forms fail-c
 - **Category:** Compatibility
 
 **Remaining gap.** The active blocklist admits a CDS view with classic extend views (`SOURCE_TYPE`
-`E`) when the extensions listed in `DDDDLSRC` match the `.APPEND` rows of the generated SQL view,
-every `DD26S` source of that view is a graph node or passes the lineage check, and each extension
-text stays inside a strict grammar. It still refuses extend view entities (`SOURCE_TYPE` `X`, which
-have no SQL view and no `DD26S` rows), extension text beyond that grammar and systems where the
-catalog tables cannot be read. Targets of associations that an extension only exposes are not
-checked, because they are reachable only through CDS path expressions that the SQL analyzer refuses
-under the blocklist; allowing path expressions there needs these targets proven first.
+`E`) or a view entity with extensions (`SOURCE_TYPE` `X`) when every source of the generated SQL
+view (`DD26S`) or of the CDS entity (`DDCDS_FROMCLAUSE`) is a graph node or passes the lineage check,
+and each extension text stays inside a strict grammar. It still refuses extension text beyond that
+grammar and systems where the catalog tables cannot be read. Targets of associations that an
+extension only exposes are not checked, because they are reachable only through CDS path
+expressions that the SQL analyzer refuses under the blocklist; allowing path expressions there needs
+these targets proven first.
 
-**Resume with.** Prove extend view entities from their active source, and prove exposed association
-targets (`DD08B`) before any change that lets the SQL analyzer accept association or column paths.
+**Resume with.** Prove exposed association targets (`DD08B`) before any change that lets the SQL
+analyzer accept association or column paths.
 
 <a id="compat-16"></a>
 ### COMPAT-16 — API-release directory cleanup
