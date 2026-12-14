@@ -194,8 +194,8 @@ While the list is active, these are refused rather than guessed at:
 - `SELECT SINGLE`, caller-supplied `INTO`/`APPENDING`, multiple statements, DML;
 - CDS table functions — live SAP does not expose their AMDP `USING` lineage in the graph;
 - CDS views whose entry entity has an access control that reads configuration or an entity other
-  than a provable association target — user-defined aspects, PFCG mappings and configuration
-  functions read sources that the SQL dependency graph omits ([COMPAT-27](roadmap.md#compat-27)). SAP does not
+  than a provable association target or PFCG mapping source — user-defined aspects and
+  configuration functions read sources that the SQL dependency graph omits ([COMPAT-27](roadmap.md#compat-27)). SAP does not
   evaluate the access controls of nested views, so those do not refuse the request;
 - CDS views with active view extensions — the SQL graph does not prove all extension sources
   ([COMPAT-28](roadmap.md#compat-28));
@@ -219,7 +219,7 @@ the feature that needs it:
 | Blocked source | Affected feature | Behaviour |
 |---|---|---|
 | `DD02L` + `DDLDEPENDENCY` | Blocklist replacement lineage | Denied before catalog access; the policy cannot prove table lineage without both |
-| `ACMRTHEADER`, `ACMRTCOND`, `ACMDTCONDITION`, `ACMACCONDITION`, `ACMENTITYSTATUS`, `ACMDCLMETADATAEN`, `ACMDCLMETADATAIE`, `ACMDCLMETADATAIN`, `ACMROLE` or `DD08B` | Blocklist access-control lineage | No runtime table is read; every [access-controlled entry entity](#access-controlled-entry-entities) is refused with `DATA_LINEAGE_UNRESOLVED` |
+| `ACMRTHEADER`, `ACMRTCOND`, `ACMDTCONDITION`, `ACMACCONDITION`, `ACMENTITYSTATUS`, `ACMDCLMETADATAEN`, `ACMDCLMETADATAIE`, `ACMDCLMETADATAIN`, `ACMROLE`, `ACMPFCGMAPPING`, `ACMAGGREGATE` or `DD08B` | Blocklist access-control lineage | No runtime table is read; every [access-controlled entry entity](#access-controlled-entry-entities) is refused with `DATA_LINEAGE_UNRESOLVED` |
 | `TADIR` | `SAPSearch(tadir_lookup, source="db"\|"both")` | Denied; retry with `source="adt"` (which cannot see orphan/ghost TADIR rows) |
 | `SEOMETAREL` | `SAPNavigate(action="hierarchy")` | Denied; use `SAPRead(type="CLAS", include="definitions")` |
 | `SEOMETAREL` | Interface-implementer where-used augmentation | Returns native results **with an explicit incompleteness warning** |
@@ -256,8 +256,13 @@ when:
   `_Supplier.AuthorizationGroup`, also over several associations, prefix-renamed by inherited
   conditions (`/SAP/1__SUPPLIER`), quantified with `all` or `exists`, filtered by conditions on the
   target's elements, or with parameters bound to literals or the session;
-- the header is not older than any contributing role, found through the entity's roles and their
-  inheritance (`ACMDCLMETADATAEN`/`IE`/`IN`, `ACMROLE`, UTC timestamps, no tolerance).
+- an `aspect pfcg_auth` leaf may compare one group of elements through a PFCG mapping, as in
+  `( { CompanyCode } ) = aspect pfcg_auth( F_CC_HIER, pfcg_mapping = I_CompanyCodeHierAuth, … )`,
+  only with `=`: the group and the mapping require each other;
+- no leaf text is truncated (`COND_CANON_EXTUSE`);
+- the header is not older than any contributing role or mapping policy, found through the entity's
+  roles and their inheritance (`ACMDCLMETADATAEN`/`IE`/`IN`, `ACMROLE`, `ACMAGGREGATE`, UTC
+  timestamps, no tolerance).
 
 Each association is resolved through the active association catalog (`DD08B`) of the entity the step
 starts from, beginning with the entry entity, never through the entity a condition was inherited
@@ -268,14 +273,22 @@ condition compares. A path target without provable lineage, a missing or ambiguo
 target that is not a table, CDS entity, view entity or projection, a filter or parameter outside
 the forms above, more than 8 associations in one path or 32 in one condition keep the refusal.
 
-Anything else keeps the refusal: user-defined aspects, PFCG mappings, other DCL functions such as
+Each PFCG mapping is resolved through its access policy (`ACMPFCGMAPPING`): exactly one mapping of
+that name, defined in an access policy, for the authorization object the leaf names, without an SACF
+scenario or mapping view. SAP reads the mapping's data source (`DATASOURCE_NAME`) in a subquery to
+find the authorization values of the compared elements, so that entity passes the same lineage check
+as a path target; a blocked source behind it denies the request with `DATA_SOURCE_BLOCKED` and the
+path `entry -> mapping -> source -> …`. A missing, ambiguous or differing mapping, more than 16
+mappings, or a source without provable lineage keep the refusal.
+
+Anything else keeps the refusal: user-defined aspects, other DCL functions such as
 `custom_configuration_values` or the context-node functions, `all`/`exists` quantifiers outside
 paths, `$parameters`, enumeration constants, runtime inheritance, hierarchy and exception operators, switchable roles, an inheritance cycle or more than
 10 inheritance levels, and any unknown value or shape. A missing, stale or unreadable runtime
 condition refuses as before, as does a system without these tables. The graph's SQL sources are
 still checked against the list as for any view. Each access-controlled entry entity adds at least
-nine fixed reads to the decision, plus one catalog read per entity a path starts from and the
-lineage reads of each path target.
+nine fixed reads to the decision, plus one catalog read per entity a path starts from, two reads
+for its PFCG mappings, and the lineage reads of each path target and mapping source.
 
 ### Cost, and what this is not
 
