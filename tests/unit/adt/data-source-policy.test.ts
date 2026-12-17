@@ -606,10 +606,34 @@ describe('merged access-control runtime condition of an entry entity', () => {
       /user-defined aspect/,
     ],
     [
-      'a DCL function',
+      'a configuration function off an own element',
       "CUSTOM_CONFIGURATION_VALUES( ENTITY => I_CONFIG, FIELD => VALUE, QUANTIFIER => EXISTS ) = 'X'",
+      { path: 'NOVIEW' },
+      /configuration function/,
+    ],
+    [
+      'a configuration function whose operator differs from the text',
+      "CUSTOM_CONFIGURATION_VALUES( ENTITY => I_CONFIG, FIELD => VALUE ) = 'X'",
+      { op: '<>' },
+      /configuration function/,
+    ],
+    [
+      'a configuration function with a further argument',
+      "CUSTOM_CONFIGURATION_VALUES( ENTITY => I_CONFIG, FIELD => VALUE, PARAMETERS => P_X ) = 'X'",
       {},
-      /function/,
+      /uses a function/,
+    ],
+    [
+      'a configuration function compared with an element',
+      'CUSTOM_CONFIGURATION_VALUES( ENTITY => I_CONFIG, FIELD => VALUE ) = COMPANYCODE',
+      {},
+      /uses a function/,
+    ],
+    [
+      'a configuration function followed by another condition',
+      "CUSTOM_CONFIGURATION_VALUES( ENTITY => I_CONFIG, FIELD => VALUE ) = 'X' OR CONTEXT_NODE_EXISTS( NAME => N ) = 'X'",
+      {},
+      /uses a function/,
     ],
     [
       'a system-state function with an object it does not take',
@@ -802,7 +826,7 @@ describe('merged access-control runtime condition of an entry entity', () => {
       addPfcgMapping(tables, 'I_COMPANYCODEHIERAUTH', 'F_CC_HIER', 'I_COMPANYCODEHIERSUBTREE');
       return tables;
     };
-    const subtree = { path: 'I_COMPANYCODEHIERAUTH', entity: 'I_COMPANYCODEHIERSUBTREE', mapping: true };
+    const subtree = { path: 'I_COMPANYCODEHIERAUTH', entity: 'I_COMPANYCODEHIERSUBTREE', origin: 'mapping' };
 
     it('returns the data source of a mapping and reads only the mapping and its policy', async () => {
       const { run, statements } = prove(mapped(company));
@@ -843,7 +867,7 @@ describe('merged access-control runtime condition of an entry entity', () => {
       addPfcgMapping(tables, 'I_BPDATACONTROLLERPRPSAUTH', 'B_BUP_DCPD', 'I_BPDATACONTROLLERUSAGE');
       await expect(prove(tables).run).resolves.toEqual([
         { path: '_ACCESSCONTROLSOURCE', entity: 'I_BUSINESSPARTNER' },
-        { path: 'I_BPDATACONTROLLERAUTH', entity: 'I_BPDATACONTROLLERUSAGE', mapping: true },
+        { path: 'I_BPDATACONTROLLERAUTH', entity: 'I_BPDATACONTROLLERUSAGE', origin: 'mapping' },
       ]);
     });
 
@@ -959,6 +983,40 @@ describe('merged access-control runtime condition of an entry entity', () => {
         cond: `( { COMPANYCODE } ) = ASPECT PFCG_AUTH( F_CC_HIER, PFCG_MAPPING = I_MAP_${index} )`,
       }));
       await refusal(acmTables(E, [{ logic: 'OR', arity: 17 }, ...leaves]), /more than 16 PFCG mappings/);
+    });
+  });
+
+  describe('configuration functions', () => {
+    const configured = (entity: string, rest = ', QUANTIFIER => EXISTS'): AcmNode => ({
+      path: 'FIELDVIEW',
+      op: '=',
+      cond: `CUSTOM_CONFIGURATION_VALUES( ENTITY => ${entity}, FIELD => CONFIG_VALUE${rest} ) = 'X'`,
+    });
+    const source = (entity: string) => ({
+      path: 'CUSTOM_CONFIGURATION_VALUES',
+      entity,
+      origin: 'configuration',
+    });
+
+    it('returns each configuration entity once, without further reads', async () => {
+      const tree = [
+        { logic: 'OR', arity: 3 },
+        configured('I_CONFIG'),
+        configured('/NS/CONFIG'),
+        configured('I_CONFIG'),
+      ];
+      const { run, statements } = prove(acmTables(E, tree as AcmNode[]));
+      await expect(run).resolves.toEqual([source('I_CONFIG'), source('/NS/CONFIG')]);
+      expect(statements).toHaveLength(9);
+    });
+
+    it.each(['', ', QUANTIFIER => ALL'])('admits the arguments "%s"', async (rest) => {
+      await expect(prove(withLeaf(configured('I_CONFIG', rest))).run).resolves.toEqual([source('I_CONFIG')]);
+    });
+
+    it('refuses more than 16 configuration entities', async () => {
+      const leaves = Array.from({ length: 17 }, (_, index) => configured(`I_CONFIG_${index}`));
+      await refusal(acmTables(E, [{ logic: 'OR', arity: 17 }, ...leaves]), /more than 16 configuration entities/);
     });
   });
 

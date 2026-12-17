@@ -360,8 +360,8 @@ export class DataSourceBlocklistGuard {
   private metadataRequests = 0;
   private graphNodes = 0;
   private readonly inspectedDdlSources = new Map<string, string>();
-  /** Entry entities whose access control was proven in this request; never shared across requests. */
-  private readonly provenAccessControls = new Set<string>();
+  /** Access-control proofs of this request by entity, `open` while one runs; never shared across requests. */
+  private readonly accessControlProofs = new Map<string, 'open' | 'proven'>();
   /** Access-control path targets whose lineage passed in this request; never shared across requests. */
   private readonly provenPathTargets = new Set<string>();
 
@@ -526,7 +526,7 @@ export class DataSourceBlocklistGuard {
     await enforceBlockedDataSources(directSources, this.blockedSources, this.resolver(true));
   }
 
-  /** Entry graphs prove their root's access control; path targets only prove SQL lineage. */
+  /** Entry graphs and configuration entities prove their root's access control; path targets only prove SQL lineage. */
   private resolver(entry: boolean): DataSourcePolicyResolver {
     return {
       resolveDirectSource: (name) => this.resolveDirectSource(name),
@@ -750,17 +750,22 @@ export class DataSourceBlocklistGuard {
     await visit(graph);
   }
 
-  /** Prove the lineage of an entity that no graph names: a blocked hit keeps its path, anything else refuses. */
+  /**
+   * Prove the lineage of an entity that no graph names: a blocked hit keeps its path, anything else
+   * refuses. With `asEntry`, the entity's own access control must be proven too, because it is not known
+   * whether SAP evaluates it there.
+   */
   private async proveSideSource(
     entry: string,
     prefix: string[],
     entity: string,
     description: string,
     refuse: (detail: string) => Error,
+    asEntry = false,
   ): Promise<void> {
-    if (this.provenPathTargets.has(entity)) return;
+    if (!asEntry && this.provenPathTargets.has(entity)) return;
     try {
-      await enforceBlockedDataSources([entity], this.blockedSources, this.resolver(false));
+      await enforceBlockedDataSources([entity], this.blockedSources, this.resolver(asEntry));
     } catch (error) {
       // A blocked source behind the entity blocks the entry whatever the proof compares.
       if (error instanceof DataSourcePolicyError && error.code === 'DATA_SOURCE_BLOCKED') {
@@ -776,16 +781,21 @@ export class DataSourceBlocklistGuard {
 
   /**
    * Admit an access-controlled entry entity only when its merged runtime condition reads nothing but
-   * its own elements, the session, the caller's authorizations, and association targets and PFCG
-   * mapping data sources whose SQL lineage passes like any direct source. Any other outcome, including a blocked, missing
-   * (SAP_BASIS 750) or unreadable runtime table, keeps the access-control refusal.
+   * its own elements, the session, the caller's authorizations, and association targets, PFCG
+   * mapping data sources and configuration entities whose SQL lineage passes like any direct source.
+   * Any other outcome, including a blocked, missing (SAP_BASIS 750) or unreadable runtime table, keeps
+   * the access-control refusal.
    */
   private async proveEntryAccessControl(graph: CdsDependencyNode): Promise<void> {
     const entity = graph.entityName;
     const refuse = (detail: string) =>
       new DataSourceLineageError(`CDS access-control predicate lineage of the entry entity is not proven: ${detail}`);
     if (!entity) throw refuse('the graph root has no entity name');
-    if (this.provenAccessControls.has(entity)) return;
+    const proof = this.accessControlProofs.get(entity);
+    if (proof === 'proven') return;
+    // Only a configuration entity is proven as an entry of its own, so only it can lead back here.
+    if (proof === 'open') throw refuse(`the access-control lineage leads back to ${entity}`);
+    this.accessControlProofs.set(entity, 'open');
     const blocked = new Set(this.blockedSources.map((name) => canonicalDataSourceName(name)));
     if (INTERNAL_DATA_OPERATIONS.access_control_lineage.sources.some((source) => blocked.has(source))) {
       throw refuse('a table the access-control proof reads is on the blocklist');
@@ -800,17 +810,19 @@ export class DataSourceBlocklistGuard {
       throw refuse(error instanceof AccessControlRuntimeError ? error.message : safeLineageFailureReason(error));
     }
     for (const target of targets) {
+      const label = { mapping: 'PFCG mapping', configuration: 'DCL function', path: 'association path' }[
+        target.origin ?? 'path'
+      ];
       await this.proveSideSource(
         graph.name,
         [graph.name, target.path],
         target.entity,
-        target.mapping
-          ? `PFCG mapping ${target.path} reads ${target.entity}`
-          : `association path ${target.path} reads ${target.entity}`,
+        `${label} ${target.path} reads ${target.entity}`,
         refuse,
+        target.origin === 'configuration',
       );
     }
-    this.provenAccessControls.add(entity);
+    this.accessControlProofs.set(entity, 'proven');
   }
 
   private async readCdsDependencyGraph(ddlSource: string, entry: boolean): Promise<CdsDependencyNode> {
