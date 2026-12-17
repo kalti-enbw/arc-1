@@ -5,17 +5,14 @@ import { XMLParser } from 'fast-xml-parser';
 import { logger } from '../server/logger.js';
 import {
   type AccessControlPathTarget,
+  type AccessControlRowReader,
   AccessControlRuntimeError,
   proveAccessControlRuntime,
 } from './access-control-runtime.js';
-import { CdsExtensionError, checkExtensionGrammar, readExtensions, skipAnnotations } from './cds-extension.js';
-import type { SourceReadResult } from './client.js';
-import {
-  asciiTrim,
-  canonicalDataSourceName,
-  DataSourceNameError,
-  dataSourcePolicyFingerprint,
-} from './data-source-name.js';
+import { ActiveDdlReader, type ActiveDdlText } from './active-ddl-reader.js';
+import { CdsExtensionError, checkExtensionGrammar, ExtensionCatalog, skipAnnotations } from './cds-extension.js';
+import { canonicalDataSourceName, DataSourceNameError, dataSourcePolicyFingerprint } from './data-source-name.js';
+import { identifyDirectSource, type ResolvedDirectDataSource } from './direct-source-identity.js';
 import { AdtApiError, AdtNetworkError, AdtSafetyError } from './errors.js';
 import { INTERNAL_DATA_OPERATIONS } from './internal-data-operations.js';
 import {
@@ -30,7 +27,6 @@ const MAX_GRAPH_NODES = 1_000;
 const MAX_DIRECT_SOURCES = 64;
 const MAX_REPLACEMENT_SOURCES = 256;
 const MAX_RESOLUTION_ROOTS = 64;
-const MAX_ACTIVE_DDL_SOURCES = 64;
 /** Extension texts read in one request, over all extended views; counted apart from the active DDLS sources. */
 const MAX_EXTENSION_SOURCES = 128;
 const MAX_ACTIVE_DDL_SOURCE_CHARS = 1_000_000;
@@ -325,11 +321,6 @@ export interface CdsDependencyNode {
   children: CdsDependencyNode[];
 }
 
-export type ResolvedDirectDataSource =
-  | { kind: 'table'; name: string }
-  | { kind: 'cds'; name: string; ddlSource: string }
-  | { kind: 'classic-view' | 'structure' | 'unknown'; name: string };
-
 export interface DataSourcePolicyResolver {
   resolveDirectSource(name: string): Promise<ResolvedDirectDataSource>;
   readTableReplacement(name: string): Promise<TableReplacement | PhysicalTableContainer | undefined>;
@@ -345,7 +336,7 @@ export interface DataSourcePolicyBackend {
   dependencyGraphAccept(): string | undefined;
   readDependencyGraph(path: string, accept: string): Promise<string>;
   readActiveDdlMetadata(name: string): Promise<string>;
-  readActiveDdlSource(name: string): Promise<Pick<SourceReadResult, 'statusCode' | 'source'>>;
+  readActiveDdlSource(name: string): Promise<ActiveDdlText>;
   /** One fixed single-table TABLE_QUERY on an access-control runtime or extension catalog table. */
   readAccessControlRows(sql: string, maxRows: number): Promise<{ columns: string[]; rows: Record<string, string>[] }>;
 }
@@ -364,11 +355,20 @@ export class DataSourceBlocklistGuard {
   private readonly accessControlProofs = new Map<string, 'open' | 'proven'>();
   /** Access-control path targets and extension sources whose lineage passed in this request; never shared across requests. */
   private readonly provenPathTargets = new Set<string>();
+  private readonly ddlReader: ActiveDdlReader;
+  private readonly extensionCatalog: ExtensionCatalog;
 
   constructor(
     private readonly blockedSources: string[],
     private readonly backend: DataSourcePolicyBackend,
-  ) {}
+  ) {
+    this.ddlReader = new ActiveDdlReader(backend, () => {
+      this.metadataRequests += 1;
+    });
+    const readRows: AccessControlRowReader = (sql, maxRows) =>
+      this.ddlReader.start(() => backend.readAccessControlRows(sql, maxRows));
+    this.extensionCatalog = new ExtensionCatalog(readRows, blockedSources);
+  }
 
   /**
    * Run one policy decision and record exactly one audit event for it, allow or deny.
@@ -401,6 +401,7 @@ export class DataSourceBlocklistGuard {
         durationMs: Date.now() - started,
       });
     } catch (error) {
+      await this.ddlReader.stop();
       if (!(error instanceof DataSourcePolicyError)) {
         // Unexpected failures still deny (fail closed), but the client only ever sees a generic,
         // redacted reason. Log the real error here so a genuine defect cannot hide behind
@@ -530,64 +531,41 @@ export class DataSourceBlocklistGuard {
   private resolver(entry: boolean): DataSourcePolicyResolver {
     return {
       resolveDirectSource: (name) => this.resolveDirectSource(name),
-      readTableReplacement: (name) => {
-        this.metadataRequests += 1;
-        return this.backend.readTableReplacement(name);
-      },
+      readTableReplacement: (name) => this.ddlReader.start(() => this.backend.readTableReplacement(name)),
       readCdsDependencyGraph: (ddlSource) => this.readCdsDependencyGraph(ddlSource, entry),
     };
   }
 
   private async resolveDirectSource(name: string): Promise<ResolvedDirectDataSource> {
     const requested = canonicalDataSourceName(name);
-    const canonicalSearchName = (displayName: string): string | undefined => {
-      // 7.50 decorates names with a parenthesized type label. Extract only that known suffix,
-      // then validate the RAW technical name before ASCII folding. Unicode uppercasing can turn
-      // invalid repository metadata such as `ſCARR` into an apparently exact `SCARR` match.
-      const match = asciiTrim(displayName).match(/^([^ ()]+)(?: \([^)]*\))?$/);
-      if (!match) return undefined;
-      try {
-        return canonicalDataSourceName(match[1]!, 'ADT repository search result');
-      } catch {
-        return undefined;
-      }
+    const search = () => this.backend.searchObject(requested, 100);
+    return identifyDirectSource(name, await this.ddlReader.once(`search ${requested}`, search));
+  }
+
+  /**
+   * Start the search and the dependency graph of entities whose lineage is proven next. Only the reads
+   * overlap: the proofs run one by one and a failed read surfaces there. A blocked entity is not read.
+   */
+  private readAhead(entities: string[]): void {
+    const blocked = new Set(this.blockedSources.map((name) => canonicalDataSourceName(name)));
+    const start = async (entity: string) => {
+      if (blocked.has(canonicalDataSourceName(entity))) return;
+      const resolved = await this.resolveDirectSource(entity);
+      if (resolved.kind !== 'cds' || blocked.has(resolved.ddlSource)) return;
+      await this.readGraphXml(resolved.ddlSource, this.backend.dependencyGraphAccept() ?? GRAPH_V3_ACCEPT);
     };
-    // NW 7.50 decorates exact names (for example "SCARR (Database Table)"
-    // and "X (Entity)"). Fuzzy search hits cannot prove source identity.
-    this.metadataRequests += 1;
-    const matches = (await this.backend.searchObject(requested, 100)).filter(
-      (match) => canonicalSearchName(match.objectName) === requested,
-    );
-    const stobMatches = matches.filter((match) => match.objectType.toUpperCase().startsWith('STOB/'));
-    const ddlsMatches = matches.filter((match) => match.objectType.toUpperCase() === 'DDLS/DF');
-    const tableMatches = matches.filter((match) => match.objectType.toUpperCase() === 'TABL/DT');
-    const structureMatches = matches.filter((match) => match.objectType.toUpperCase() === 'TABL/DS');
-    const viewMatches = matches.filter((match) => match.objectType.toUpperCase() === 'VIEW/DV');
+    for (const entity of entities) start(entity).catch(() => undefined);
+  }
 
-    const competingKinds =
-      Number(stobMatches.length > 0) + Number(tableMatches.length > 0) + Number(viewMatches.length > 0);
-    if (competingKinds > 1) return { kind: 'unknown', name };
-
-    if (stobMatches.length > 0) {
-      const ddlSources = new Set<string>();
-      for (const match of [...stobMatches, ...ddlsMatches]) {
-        const sourceMatch = match.uri.match(/\/ddic\/ddl\/sources\/([^/?#]+)(?:\/source\/main)?(?:#|$)/i);
-        if (!sourceMatch?.[1]) continue;
-        try {
-          ddlSources.add(canonicalDataSourceName(decodeURIComponent(sourceMatch[1])));
-        } catch {
-          return { kind: 'unknown', name };
-        }
-      }
-      if (ddlSources.size !== 1) return { kind: 'unknown', name };
-      return { kind: 'cds', name, ddlSource: [...ddlSources][0]! };
-    }
-
-    if (tableMatches.length === 1) return { kind: 'table', name };
-    if (tableMatches.length > 1) return { kind: 'unknown', name };
-    if (viewMatches.length > 0) return { kind: 'classic-view', name };
-    if (structureMatches.length > 0) return { kind: 'structure', name };
-    return { kind: 'unknown', name };
+  /** The dependency graph response of one DDLS source, read once per request and media type. */
+  private readGraphXml(ddlSource: string, accept: string): Promise<string> {
+    const params = new URLSearchParams({ ddlsourceName: ddlSource });
+    // Metrics add roughly 40% payload without changing topology, and authorization only needs
+    // topology. Live-verified: the v3 media type returns 406 on SAP_BASIS 750, which is what
+    // drives the element-info fallback in readCdsDependencyGraph.
+    if (/SQLDependencyModel/i.test(accept)) params.set('addMetrics', 'false');
+    const path = `${CDS_DEPENDENCY_GRAPH_PATH}?${params.toString()}`;
+    return this.ddlReader.once(`graph ${accept} ${path}`, () => this.backend.readDependencyGraph(path, accept));
   }
 
   private async proveTableEntity(name: string): Promise<CdsDependencyNode> {
@@ -672,6 +650,19 @@ export class DataSourceBlocklistGuard {
       for (const child of node.children) collectSources(child);
     };
     collectSources(graph);
+    // The visit below judges the sources one by one in graph order; only their reads overlap.
+    const startReads = (node: CdsDependencyNode): void => {
+      if ((CDS_VIEW_KINDS as readonly string[]).includes(node.kind) && node.ddlSource) {
+        const source = node.ddlSource;
+        const reads = this.ddlReader.readSource(source);
+        // Only a hint to read ahead; the visit decides on the parsed metadata.
+        const readAhead = (xml: string) =>
+          xml.includes(EXTENDED_VIEW_REL) ? this.extensionCatalog.readExtensions(source) : undefined;
+        reads?.metadata.then(readAhead).catch(() => undefined);
+      }
+      for (const child of node.children) startReads(child);
+    };
+    startReads(graph);
     const visit = async (node: CdsDependencyNode): Promise<void> => {
       if ((CDS_VIEW_KINDS as readonly string[]).includes(node.kind)) {
         const source = node.ddlSource;
@@ -682,11 +673,9 @@ export class DataSourceBlocklistGuard {
           throw new DataSourceLineageError(`CDS graph did not prove a consistent entity for DDLS source ${source}`);
         }
         if (!inspected) {
-          if (this.inspectedDdlSources.size >= MAX_ACTIVE_DDL_SOURCES) {
-            throw new DataSourceLineageError('active DDLS source inspection limit exceeded');
-          }
-          this.metadataRequests += 1;
-          const metadataXml = await this.backend.readActiveDdlMetadata(source);
+          const reads = this.ddlReader.readSource(source);
+          if (!reads) throw new DataSourceLineageError('active DDLS source inspection limit exceeded');
+          const metadataXml = await reads.metadata;
           if (!metadataXml || metadataXml.length > MAX_GRAPH_XML_CHARS) {
             throw new DataSourceLineageError(`active DDLS metadata ${source} is empty or exceeds the input limit`);
           }
@@ -709,7 +698,7 @@ export class DataSourceBlocklistGuard {
           if (links.some((link) => asRecord(link) && attribute(asRecord(link)!, 'rel') === EXTENDED_VIEW_REL)) {
             await this.proveExtensions(source, graphSources);
           }
-          const executable = await this.readExecutableDdl(source);
+          const executable = this.executableDdl(source, await reads.text);
           const declaration = activeViewDeclaration(executable);
           if (!declaration || canonicalDataSourceName(declaration[1]!) !== entity) {
             throw new DataSourceLineageError(`active DDLS source ${source} did not declare the expected CDS entity`);
@@ -734,9 +723,7 @@ export class DataSourceBlocklistGuard {
   }
 
   /** The complete active source of one DDLS with comments and literals masked. */
-  private async readExecutableDdl(source: string): Promise<string> {
-    this.metadataRequests += 1;
-    const { source: text, statusCode } = await this.backend.readActiveDdlSource(source);
+  private executableDdl(source: string, { source: text, statusCode }: ActiveDdlText): string {
     if (statusCode !== 200 || !text || text.length > MAX_ACTIVE_DDL_SOURCE_CHARS) {
       throw new DataSourceLineageError(
         `active DDLS source ${source} requires a complete response within the input limit`,
@@ -754,10 +741,6 @@ export class DataSourceBlocklistGuard {
   private async proveExtensions(base: string, graphSources: ReadonlySet<string>): Promise<void> {
     const refuse = (detail: string) =>
       new DataSourceLineageError(`active DDLS source ${base} has an extension outside the SQL graph: ${detail}`);
-    const blocked = new Set(this.blockedSources.map((name) => canonicalDataSourceName(name)));
-    if (INTERNAL_DATA_OPERATIONS.extension_lineage.sources.some((table) => blocked.has(table))) {
-      throw refuse('a table the extension proof reads is on the blocklist');
-    }
     const reason = (error: unknown) =>
       error instanceof CdsExtensionError || error instanceof AccessControlRuntimeError
         ? error.message
@@ -765,10 +748,7 @@ export class DataSourceBlocklistGuard {
     if (this.provingExtensions.has(base)) throw refuse('the extension lineage leads back to the view');
     this.provingExtensions.add(base);
     try {
-      const { kind, extensions, sources } = await readExtensions((sql, maxRows) => {
-        this.metadataRequests += 1;
-        return this.backend.readAccessControlRows(sql, maxRows);
-      }, base);
+      const { kind, extensions, sources } = await this.extensionCatalog.readExtensions(base);
       for (const source of sources) {
         if (graphSources.has(source)) continue;
         await this.proveSideSource(base, [base], source, `extension source ${source}`, refuse);
@@ -777,9 +757,12 @@ export class DataSourceBlocklistGuard {
       if (this.inspectedExtensions.size + extensions.length > MAX_EXTENSION_SOURCES) {
         throw refuse('the extension inspection limit would be exceeded');
       }
-      for (const extension of extensions) {
+      const texts = extensions.map((extension) => {
         this.inspectedExtensions.add(extension);
-        const executable = await this.readExecutableDdl(extension);
+        return { extension, read: this.ddlReader.readText(extension) };
+      });
+      for (const { extension, read } of texts) {
+        const executable = this.executableDdl(extension, await read);
         checkExtensionGrammar(executable, base, extension, kind);
         assertFunctionCalls(extension, executable, executable);
       }
@@ -851,6 +834,7 @@ export class DataSourceBlocklistGuard {
     } catch (error) {
       throw refuse(error instanceof AccessControlRuntimeError ? error.message : safeLineageFailureReason(error));
     }
+    this.readAhead(targets.map((target) => target.entity));
     for (const target of targets) {
       const label = { mapping: 'PFCG mapping', configuration: 'DCL function', path: 'association path' }[
         target.origin ?? 'path'
@@ -868,19 +852,10 @@ export class DataSourceBlocklistGuard {
   }
 
   private async readCdsDependencyGraph(ddlSource: string, entry: boolean): Promise<CdsDependencyNode> {
-    const collection = CDS_DEPENDENCY_GRAPH_PATH;
     const requestGraph = async (accept: string): Promise<CdsDependencyNode> => {
-      const params = new URLSearchParams({ ddlsourceName: ddlSource });
-      // Metrics add roughly 40% payload without changing topology, and authorization only needs
-      // topology. Live-verified: the v3 media type returns 406 on SAP_BASIS 750, which is what
-      // drives the element-info fallback below.
-      if (/SQLDependencyModel/i.test(accept)) params.set('addMetrics', 'false');
-      this.metadataRequests += 1;
       let graph: CdsDependencyNode;
       try {
-        graph = await this.parseProvenGraph(
-          await this.backend.readDependencyGraph(`${collection}?${params.toString()}`, accept),
-        );
+        graph = await this.parseProvenGraph(await this.readGraphXml(ddlSource, accept));
       } catch (error) {
         if (
           !(error instanceof AdtApiError) ||
@@ -898,7 +873,7 @@ export class DataSourceBlocklistGuard {
     const discoveredAccept = this.backend.dependencyGraphAccept();
     if (discoveredAccept) return requestGraph(discoveredAccept);
     try {
-      return await requestGraph('application/vnd.sap.adt.ddl.SQLDependencyModel.v3+xml');
+      return await requestGraph(GRAPH_V3_ACCEPT);
     } catch (error) {
       if (!(error instanceof AdtApiError) || ![406, 415].includes(error.statusCode)) throw error;
       return requestGraph('application/vnd.sap.adt.elementinfo+xml');
@@ -908,6 +883,7 @@ export class DataSourceBlocklistGuard {
 
 /** Endpoint the SQL dependency graph is served from. */
 export const CDS_DEPENDENCY_GRAPH_PATH = '/sap/bc/adt/ddic/ddl/dependencies/graphdata';
+const GRAPH_V3_ACCEPT = 'application/vnd.sap.adt.ddl.SQLDependencyModel.v3+xml';
 
 function asRecord(value: unknown): Record<string, unknown> | undefined {
   return value && typeof value === 'object' && !Array.isArray(value) ? (value as Record<string, unknown>) : undefined;
@@ -1282,7 +1258,7 @@ export async function enforceBlockedDataSources(
   }
   if (roots.length === 0) throw unresolved('UNKNOWN', [], 'no direct source was supplied');
 
-  const replacementCache = new Map<string, TableReplacement | PhysicalTableContainer | undefined>();
+  const replacementReads = new Map<string, ReturnType<DataSourcePolicyResolver['readTableReplacement']>>();
   const activeResolution = new Set<string>();
 
   const checkBlocked = (directSource: string, path: string[], aliases: string[]): void => {
@@ -1306,14 +1282,15 @@ export async function enforceBlockedDataSources(
     throw unresolved(roots[0]!, [roots[0]!], `request exceeds direct-source limit ${MAX_DIRECT_SOURCES}`);
   }
 
-  const replacementFor = async (table: string): Promise<TableReplacement | PhysicalTableContainer | undefined> => {
-    if (replacementCache.has(table)) return replacementCache.get(table);
-    if (replacementCache.size >= MAX_REPLACEMENT_SOURCES) {
-      throw new DataSourceLineageError(`replacement inspection exceeds source limit ${MAX_REPLACEMENT_SOURCES}`);
+  /** Start the read of one table, once per evaluation; undefined for a table beyond the limit. */
+  const startReplacement = (table: string) => {
+    let read = replacementReads.get(table);
+    if (!read && replacementReads.size < MAX_REPLACEMENT_SOURCES) {
+      read = resolver.readTableReplacement(table);
+      read.catch(() => undefined);
+      replacementReads.set(table, read);
     }
-    const replacement = await resolver.readTableReplacement(table);
-    replacementCache.set(table, replacement);
-    return replacement;
+    return read;
   };
 
   const replacementAt = async (
@@ -1325,7 +1302,11 @@ export async function enforceBlockedDataSources(
       for (const source of INTERNAL_DATA_OPERATIONS.replacement_lineage.sources) {
         checkBlocked(directSource, [...path, source], [source]);
       }
-      const lineage = await replacementFor(table);
+      const read = startReplacement(table);
+      if (!read) {
+        throw new DataSourceLineageError(`replacement inspection exceeds source limit ${MAX_REPLACEMENT_SOURCES}`);
+      }
+      const lineage = await read;
       if (lineage && 'container' in lineage) {
         // Blocking the pool/cluster blocks every logical table stored in it.
         checkBlocked(directSource, [...path, lineage.container], [lineage.container]);
@@ -1442,6 +1423,12 @@ export async function enforceBlockedDataSources(
       }
       for (const child of node.children) await expandReplacements(child, [...nodePath, child.name]);
     };
+    // The walk judges the tables one by one in graph order; only their reads overlap.
+    const startReads = (node: CdsDependencyNode): void => {
+      if (node.kind === 'TABLE') startReplacement(node.name);
+      for (const child of node.children) startReads(child);
+    };
+    if (!INTERNAL_DATA_OPERATIONS.replacement_lineage.sources.some((source) => blocked.has(source))) startReads(graph);
     await expandReplacements(graph, graphPath);
   };
 

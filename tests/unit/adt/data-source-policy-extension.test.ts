@@ -202,6 +202,10 @@ const withExtension = (world: World, text: string): World => ({
 const refusal = (reason: RegExp) =>
   expect.objectContaining({ code: 'DATA_LINEAGE_UNRESOLVED', reason: expect.stringMatching(reason) });
 
+/** Graph leaf of the table CEPC. */
+const CEPC =
+  '<abapsource:elementInfo adtcore:uri="/sap/bc/adt/ddic/tables/cepc" adtcore:type="TABL/DT" adtcore:name="CEPC"><abapsource:properties><abapsource:entry abapsource:key="TYPE">TABLE</abapsource:entry><abapsource:entry abapsource:key="RELATION">FROM</abapsource:entry><abapsource:entry abapsource:key="NODE_NAME">CEPC</abapsource:entry><abapsource:entry abapsource:key="DB_EXISTS">X</abapsource:entry><abapsource:entry abapsource:key="AC_STATE">NA</abapsource:entry></abapsource:properties></abapsource:elementInfo>';
+
 describe('CDS views with classic extend views', () => {
   it('admits a base view whose extension reads through path fields of the base', async () => {
     const b = backend(PROFITCENTER);
@@ -258,10 +262,8 @@ describe('CDS views with classic extend views', () => {
   it('refuses a generated-view source whose lineage leads back to the extended view', async () => {
     const entry = (ddls: string, entity: string, node: string, relation: string, children: string) =>
       `<abapsource:elementInfo adtcore:uri="/sap/bc/adt/ddic/ddl/sources/${ddls.toLowerCase()}" adtcore:type="DDLS/DF" adtcore:name="${ddls}"><abapsource:properties><abapsource:entry abapsource:key="TYPE">CDS_VIEW</abapsource:entry><abapsource:entry abapsource:key="RELATION">${relation}</abapsource:entry><abapsource:entry abapsource:key="ENTITY_NAME">${entity}</abapsource:entry><abapsource:entry abapsource:key="NODE_NAME">${node}</abapsource:entry><abapsource:entry abapsource:key="DB_EXISTS">X</abapsource:entry><abapsource:entry abapsource:key="AC_STATE">NONE</abapsource:entry></abapsource:properties>${children}</abapsource:elementInfo>`;
-    const cepc =
-      '<abapsource:elementInfo adtcore:uri="/sap/bc/adt/ddic/tables/cepc" adtcore:type="TABL/DT" adtcore:name="CEPC"><abapsource:properties><abapsource:entry abapsource:key="TYPE">TABLE</abapsource:entry><abapsource:entry abapsource:key="RELATION">FROM</abapsource:entry><abapsource:entry abapsource:key="NODE_NAME">CEPC</abapsource:entry><abapsource:entry abapsource:key="DB_EXISTS">X</abapsource:entry><abapsource:entry abapsource:key="AC_STATE">NA</abapsource:entry></abapsource:properties></abapsource:elementInfo>';
     const xmlns = ' xmlns:abapsource="http://www.sap.com/adt/abapsource" xmlns:adtcore="http://www.sap.com/adt/core"';
-    const root = entry('I_PROFITCENTER', 'I_ProfitCenter', 'IFIPROFITCENTER', '', cepc).replace(
+    const root = entry('I_PROFITCENTER', 'I_ProfitCenter', 'IFIPROFITCENTER', '', CEPC).replace(
       '<abapsource:elementInfo ',
       `<abapsource:elementInfo${xmlns} `,
     );
@@ -270,7 +272,7 @@ describe('CDS views with classic extend views', () => {
       'ZEXT_Loop',
       'ZEXTLOOP',
       '',
-      entry('I_PROFITCENTER', 'I_ProfitCenter', 'IFIPROFITCENTER', 'FROM', cepc),
+      entry('I_PROFITCENTER', 'I_ProfitCenter', 'IFIPROFITCENTER', 'FROM', CEPC),
     ).replace('<abapsource:elementInfo ', `<abapsource:elementInfo${xmlns} `);
     const world: World = {
       ...PROFITCENTER,
@@ -336,7 +338,7 @@ describe('CDS views with classic extend views', () => {
       [
         'two active SQL views',
         (rows: AcmTables) => rows.DDLDEPENDENCY!.push({ ...rows.DDLDEPENDENCY![0]!, OBJECTNAME: 'IOTHER' }),
-        /row limit 1/,
+        /has 2 active SQL views instead of one/,
       ],
       ['no generated-view source', (rows: AcmTables) => (rows.DD26S = []), /has no sources/],
       [
@@ -512,10 +514,8 @@ describe('extension budget', () => {
   /** Views I_VIEW<letter> over CEPC, each with 64 extensions, resolved in one request. */
   function views(letters: string[]) {
     const xmlns = ' xmlns:abapsource="http://www.sap.com/adt/abapsource" xmlns:adtcore="http://www.sap.com/adt/core"';
-    const cepc =
-      '<abapsource:elementInfo adtcore:uri="/sap/bc/adt/ddic/tables/cepc" adtcore:type="TABL/DT" adtcore:name="CEPC"><abapsource:properties><abapsource:entry abapsource:key="TYPE">TABLE</abapsource:entry><abapsource:entry abapsource:key="RELATION">FROM</abapsource:entry><abapsource:entry abapsource:key="NODE_NAME">CEPC</abapsource:entry><abapsource:entry abapsource:key="DB_EXISTS">X</abapsource:entry><abapsource:entry abapsource:key="AC_STATE">NA</abapsource:entry></abapsource:properties></abapsource:elementInfo>';
     const graph = (base: string, entity: string) =>
-      `<abapsource:elementInfo${xmlns} adtcore:uri="/sap/bc/adt/ddic/ddl/sources/${base.toLowerCase()}" adtcore:type="DDLS/DF" adtcore:name="${base}"><abapsource:properties><abapsource:entry abapsource:key="TYPE">CDS_VIEW</abapsource:entry><abapsource:entry abapsource:key="RELATION"></abapsource:entry><abapsource:entry abapsource:key="ENTITY_NAME">${entity}</abapsource:entry><abapsource:entry abapsource:key="NODE_NAME">${base.replace('_', '')}</abapsource:entry><abapsource:entry abapsource:key="DB_EXISTS">X</abapsource:entry><abapsource:entry abapsource:key="AC_STATE">NONE</abapsource:entry></abapsource:properties>${cepc}</abapsource:elementInfo>`;
+      `<abapsource:elementInfo${xmlns} adtcore:uri="/sap/bc/adt/ddic/ddl/sources/${base.toLowerCase()}" adtcore:type="DDLS/DF" adtcore:name="${base}"><abapsource:properties><abapsource:entry abapsource:key="TYPE">CDS_VIEW</abapsource:entry><abapsource:entry abapsource:key="RELATION"></abapsource:entry><abapsource:entry abapsource:key="ENTITY_NAME">${entity}</abapsource:entry><abapsource:entry abapsource:key="NODE_NAME">${base.replace('_', '')}</abapsource:entry><abapsource:entry abapsource:key="DB_EXISTS">X</abapsource:entry><abapsource:entry abapsource:key="AC_STATE">NONE</abapsource:entry></abapsource:properties>${CEPC}</abapsource:elementInfo>`;
     const worlds: World[] = letters.map((letter) => {
       const base = `I_VIEW${letter}`;
       const entity = `I_View${letter}`;
@@ -565,6 +565,275 @@ describe('extension budget', () => {
       refusal(/extension inspection limit would be exceeded/),
     );
     expect(b.readActiveDdlSource).not.toHaveBeenCalledWith('ZEXT_I_VIEWC_0');
+  });
+});
+
+describe('concurrent reads of active DDLS sources', () => {
+  /** One root over `count - 1` nested views over CEPC, without access controls or extensions. */
+  function nested(count: number) {
+    const names = Array.from({ length: count }, (_, i) => `I_NODE${i}`);
+    const node = (name: string, relation: string, children: string) =>
+      `<abapsource:elementInfo adtcore:uri="/sap/bc/adt/ddic/ddl/sources/${name.toLowerCase()}" adtcore:type="DDLS/DF" adtcore:name="${name}"><abapsource:properties><abapsource:entry abapsource:key="TYPE">CDS_VIEW</abapsource:entry><abapsource:entry abapsource:key="RELATION">${relation}</abapsource:entry><abapsource:entry abapsource:key="ENTITY_NAME">${name}</abapsource:entry><abapsource:entry abapsource:key="NODE_NAME">${name.replace('_', '')}</abapsource:entry><abapsource:entry abapsource:key="DB_EXISTS">X</abapsource:entry><abapsource:entry abapsource:key="AC_STATE">NONE</abapsource:entry></abapsource:properties>${children}</abapsource:elementInfo>`;
+    const graph = node(
+      names[0]!,
+      '',
+      names
+        .slice(1)
+        .map((name) => node(name, 'FROM', CEPC))
+        .join(''),
+    ).replace(
+      '<abapsource:elementInfo',
+      '<abapsource:elementInfo xmlns:abapsource="http://www.sap.com/adt/abapsource" xmlns:adtcore="http://www.sap.com/adt/core"',
+    );
+    const world: World = {
+      base: 'I_NODE0',
+      graph,
+      sqlView: 'INODE0',
+      sources: Object.fromEntries(names.map((name) => [name, `define view ${name} as select from cepc { key prctr }`])),
+      extensions: [],
+      generated: [],
+    };
+    const b = backend(world);
+    const describeSource = b.readActiveDdlMetadata.getMockImplementation()!;
+    b.readActiveDdlMetadata.mockImplementation(async (name: string) =>
+      (await describeSource(name)).replace(/<atom:link[^>]*>/, ''),
+    );
+    return { world, b };
+  }
+
+  /** Every DDLS read takes one macrotask; returns the highest number in flight and the number still running. */
+  function slowReads(b: ReturnType<typeof backend>) {
+    const flight = { now: 0, peak: 0 };
+    const slow =
+      <T>(read: (name: string) => Promise<T>) =>
+      async (name: string) => {
+        flight.peak = Math.max(flight.peak, ++flight.now);
+        await new Promise((resolve) => setTimeout(resolve, 1));
+        flight.now--;
+        return read(name);
+      };
+    b.readActiveDdlMetadata.mockImplementation(slow(b.readActiveDdlMetadata.getMockImplementation()!));
+    b.readActiveDdlSource.mockImplementation(slow(b.readActiveDdlSource.getMockImplementation()!));
+    return flight;
+  }
+
+  it('reads the sources of the CDS nodes at most five at a time and each one once', async () => {
+    const { world, b } = nested(20);
+    const flight = slowReads(b);
+    await expect(enforce(world, ['USR02'], b)).resolves.toBeUndefined();
+    expect(flight.peak).toBe(5);
+    expect(b.readActiveDdlMetadata).toHaveBeenCalledTimes(20);
+    expect(b.readActiveDdlSource).toHaveBeenCalledTimes(20);
+  });
+
+  it('reads the extension texts of one view at most five at a time', async () => {
+    const extension = PROFITCENTER.extensions[0]!;
+    const extensions = Array.from({ length: 12 }, (_, i) => ({
+      name: `ZEXT_PC_${i}`,
+      append: `ZEXTAPPPC${i}`,
+      text: extension.text.replaceAll('ZEXT_ProfitCenterBasic', `ZEXT_PC_${i}`),
+    }));
+    const world: World = { ...PROFITCENTER, extensions };
+    const b = backend(world);
+    const read = b.readActiveDdlSource.getMockImplementation()!;
+    let now = 0;
+    let peak = 0;
+    b.readActiveDdlSource.mockImplementation(async (name: string) => {
+      if (!name.startsWith('ZEXT_PC_')) return read(name);
+      peak = Math.max(peak, ++now);
+      await new Promise((resolve) => setTimeout(resolve, 1));
+      now--;
+      return read(name);
+    });
+    await expect(enforce(world, ['USR02'], b)).resolves.toBeUndefined();
+    expect(peak).toBe(5);
+  });
+
+  it('refuses for the first source in graph order, not for the read that fails first', async () => {
+    const { world, b } = nested(4);
+    const read = b.readActiveDdlSource.getMockImplementation()!;
+    b.readActiveDdlSource.mockImplementation(async (name: string) => {
+      if (name === 'I_NODE2') throw new Error('late node fails at once');
+      if (name !== 'I_NODE1') return read(name);
+      await new Promise((resolve) => setTimeout(resolve, 5));
+      return { statusCode: 200, source: 'define view I_NODE1 as select from cepc { z_hidden( prctr ) as x }' };
+    });
+    await expect(enforce(world, ['USR02'], b)).rejects.toMatchObject(refusal(/Z_HIDDEN/));
+  });
+
+  it('drops queued reads on a refusal and lets no running read outlive it', async () => {
+    const { world, b } = nested(40);
+    world.sources.I_NODE0 = 'define view I_NODE0 as select from cepc { z_hidden( prctr ) as x }';
+    const broken = backend(world);
+    broken.readActiveDdlMetadata.mockImplementation(b.readActiveDdlMetadata.getMockImplementation()!);
+    const flight = slowReads(broken);
+    await expect(enforce(world, ['USR02'], broken)).rejects.toMatchObject(refusal(/Z_HIDDEN/));
+    const reads = () => broken.readActiveDdlMetadata.mock.calls.length + broken.readActiveDdlSource.mock.calls.length;
+    const started = reads();
+    expect(flight.now).toBe(0);
+    expect(started).toBeLessThan(20);
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    expect(reads()).toBe(started);
+  });
+
+  it('admits 64 CDS nodes and refuses 65 without reading more than 64 sources', async () => {
+    const full = nested(64);
+    await expect(enforce(full.world, ['USR02'], full.b)).resolves.toBeUndefined();
+    const { world, b } = nested(65);
+    await expect(enforce(world, ['USR02'], b)).rejects.toMatchObject(
+      refusal(/active DDLS source inspection limit exceeded/),
+    );
+    expect(b.readActiveDdlMetadata).toHaveBeenCalledTimes(64);
+    // The parser orders children by name.
+    expect(b.readActiveDdlMetadata).not.toHaveBeenCalledWith('I_NODE9');
+  });
+});
+
+describe('concurrent catalog reads', () => {
+  /** A root over `count` extended views, each over a table of its own. */
+  function extended(count: number) {
+    const names = Array.from({ length: count }, (_, i) => `I_NODE${i}`);
+    const node = (name: string, relation: string, children: string) =>
+      `<abapsource:elementInfo adtcore:uri="/sap/bc/adt/ddic/ddl/sources/${name.toLowerCase()}" adtcore:type="DDLS/DF" adtcore:name="${name}"><abapsource:properties><abapsource:entry abapsource:key="TYPE">CDS_VIEW</abapsource:entry><abapsource:entry abapsource:key="RELATION">${relation}</abapsource:entry><abapsource:entry abapsource:key="ENTITY_NAME">${name}</abapsource:entry><abapsource:entry abapsource:key="NODE_NAME">${name.replace('_', '')}</abapsource:entry><abapsource:entry abapsource:key="DB_EXISTS">X</abapsource:entry><abapsource:entry abapsource:key="AC_STATE">NONE</abapsource:entry></abapsource:properties>${children}</abapsource:elementInfo>`;
+    const table = (i: number) => CEPC.replaceAll('CEPC', `ZTAB${i}`).replaceAll('cepc', `ztab${i}`);
+    const graph = node('I_ROOT', '', names.map((name, i) => node(name, 'FROM', table(i))).join('')).replace(
+      '<abapsource:elementInfo',
+      '<abapsource:elementInfo xmlns:abapsource="http://www.sap.com/adt/abapsource" xmlns:adtcore="http://www.sap.com/adt/core"',
+    );
+    const sources = { I_ROOT: 'define view I_ROOT as select from I_NODE0 { key prctr }' };
+    const world: World = {
+      base: 'I_ROOT',
+      graph,
+      sqlView: 'IROOT',
+      sources: Object.assign(
+        sources,
+        Object.fromEntries(names.map((name, i) => [name, `define view ${name} as select from ztab${i} { key prctr }`])),
+      ),
+      extensions: names.map((name, i) => ({
+        name: `ZEXT_${i}`,
+        append: `ZAPP${i}`,
+        text: `extend view ${name} with ZEXT_${i} { ztab${i}.zz as ZZ }`,
+      })),
+      generated: [],
+    };
+    const rows: AcmTables = { DDLDEPENDENCY: [], DDDDLSRC: [], DD27S: [], DD26S: [] };
+    names.forEach((name, i) => {
+      const sqlView = name.replace('_', '');
+      // A classic view owns its CDS entity next to its SQL view.
+      for (const [OBJECTTYPE, OBJECTNAME] of [
+        ['STOB', name],
+        ['VIEW', sqlView],
+      ] as const) {
+        rows.DDLDEPENDENCY!.push({ DDLNAME: name, OBJECTTYPE, STATE: 'A', OBJECTNAME });
+      }
+      rows.DDDDLSRC!.push({ DDLNAME: `ZEXT_${i}`, SOURCE_TYPE: 'E', PARENTNAME: name, AS4LOCAL: 'A' });
+      rows.DD27S!.push({ VIEWNAME: sqlView, VIEWFIELD: '.APPEND', TABNAME: `ZAPP${i}`, AS4LOCAL: 'A' });
+      rows.DD26S!.push({ VIEWNAME: sqlView, TABNAME: `ZTAB${i}`, AS4LOCAL: 'A' });
+    });
+    const b = backend(world, rows);
+    const metadata = b.readActiveDdlMetadata.getMockImplementation()!;
+    b.readActiveDdlMetadata.mockImplementation(async (name: string) => {
+      const xml = await metadata(name);
+      const link = `<atom:link rel="${EXTENDED_VIEW}" href="source/main#name=${name}"/>`;
+      return name === 'I_ROOT'
+        ? xml.replace(/<atom:link[^>]*>/, '')
+        : xml.replace('</ddl:ddlSource>', `${link}</ddl:ddlSource>`);
+    });
+    return { world, b };
+  }
+
+  const pause = (ms = 1) => new Promise((resolve) => setTimeout(resolve, ms));
+
+  /** Let each call take one macrotask; returns the highest number in flight and the number still running. */
+  function slow<A extends unknown[], T>(read: {
+    getMockImplementation(): ((...args: A) => Promise<T>) | undefined;
+    mockImplementation(implementation: (...args: A) => Promise<T>): unknown;
+  }) {
+    const flight = { now: 0, peak: 0 };
+    const answer = read.getMockImplementation()!;
+    read.mockImplementation(async (...args: A) => {
+      flight.peak = Math.max(flight.peak, ++flight.now);
+      await pause();
+      flight.now--;
+      return answer(...args);
+    });
+    return flight;
+  }
+
+  const tableOf = (sql: string) => sql.match(/FROM (\S+)/)?.[1];
+
+  it('reads the extension catalog of several views at most five at a time and each row set once', async () => {
+    const { world, b } = extended(6);
+    const flight = slow(b.readAccessControlRows);
+    await expect(enforce(world, ['USR02'], b)).resolves.toBeUndefined();
+    expect(flight.peak).toBe(5);
+    const statements = b.readAccessControlRows.mock.calls.map(([sql]) => sql);
+    expect(new Set(statements).size).toBe(statements.length);
+    for (const table of ['DDDDLSRC', 'DDLDEPENDENCY', 'DD27S', 'DD26S']) {
+      expect(statements.filter((sql) => tableOf(sql) === table)).toHaveLength(6);
+    }
+  });
+
+  it('reads the table replacements of one graph at most five at a time and each table once', async () => {
+    const { world, b } = extended(12);
+    const flight = slow(b.readTableReplacement);
+    await expect(enforce(world, ['USR02'], b)).resolves.toBeUndefined();
+    expect(flight.peak).toBe(5);
+    expect(b.readTableReplacement).toHaveBeenCalledTimes(12);
+  });
+
+  it('refuses for the first table in graph order, not for the read that fails first', async () => {
+    const { world, b } = extended(3);
+    b.readTableReplacement.mockImplementation((async (name: string) => {
+      if (name === 'ZTAB2') throw new Error('late table fails at once');
+      await pause(5);
+      return name === 'ZTAB0' ? { container: 'USR02' } : undefined;
+    }) as () => Promise<undefined>);
+    await expect(enforce(world, ['USR02'], b)).rejects.toMatchObject({
+      code: 'DATA_SOURCE_BLOCKED',
+      sourcePath: ['I_ROOT', 'I_NODE0', 'ZTAB0', 'USR02'],
+    });
+  });
+
+  it('refuses for the first extended view in graph order, not for the catalog read that fails first', async () => {
+    const { world, b } = extended(3);
+    const answer = b.readAccessControlRows.getMockImplementation()!;
+    b.readAccessControlRows.mockImplementation(async (sql: string) => {
+      if (tableOf(sql) === 'DDDDLSRC' && sql.includes('I_NODE2')) throw new Error('late view fails at once');
+      await pause(5);
+      const result = await answer(sql);
+      return tableOf(sql) === 'DDDDLSRC' && sql.includes('I_NODE0') ? { ...result, rows: [] } : result;
+    });
+    await expect(enforce(world, ['USR02'], b)).rejects.toMatchObject(refusal(/I_NODE0 has no extend view/));
+  });
+
+  it('drops queued catalog reads on a refusal and lets no running read outlive it', async () => {
+    const { world, b } = extended(20);
+    world.sources.I_ROOT = 'define view I_ROOT as select from I_NODE0 { z_hidden( prctr ) as x }';
+    const broken = backend(world);
+    broken.readActiveDdlMetadata.mockImplementation(b.readActiveDdlMetadata.getMockImplementation()!);
+    broken.readAccessControlRows.mockImplementation(b.readAccessControlRows.getMockImplementation()!);
+    const flight = slow(broken.readAccessControlRows);
+    await expect(enforce(world, ['USR02'], broken)).rejects.toMatchObject(refusal(/Z_HIDDEN/));
+    const started = broken.readAccessControlRows.mock.calls.length;
+    expect(flight.now).toBe(0);
+    expect(started).toBeLessThan(40);
+    await pause(10);
+    expect(broken.readAccessControlRows).toHaveBeenCalledTimes(started);
+  });
+
+  it('reads no catalog row ahead when a table the proof reads is on the blocklist', async () => {
+    const extension = extended(3);
+    await expect(enforce(extension.world, ['DD26S'], extension.b)).rejects.toMatchObject(
+      refusal(/a table the extension proof reads is on the blocklist/),
+    );
+    expect(extension.b.readAccessControlRows).not.toHaveBeenCalled();
+    const replacement = extended(3);
+    await expect(enforce(replacement.world, ['DD02L'], replacement.b)).rejects.toMatchObject({
+      code: 'DATA_SOURCE_BLOCKED',
+      matchedSource: 'DD02L',
+    });
+    expect(replacement.b.readTableReplacement).not.toHaveBeenCalled();
   });
 });
 
@@ -652,7 +921,7 @@ describe('CDS view entities with extensions', () => {
       [
         'a base with a second dependency',
         (rows: AcmTables) => rows.DDLDEPENDENCY!.push({ ...rows.DDLDEPENDENCY![0]!, OBJECTTYPE: 'VIEW' }),
-        /DDLDEPENDENCY exceeds row limit 1/,
+        /not a view entity with one active CDS entity/,
       ],
       ['no catalog source', (rows: AcmTables) => (rows.DDCDS_FROMCLAUSE = []), /CDS entity of .* has no sources/],
       [

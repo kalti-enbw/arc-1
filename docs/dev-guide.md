@@ -1525,6 +1525,8 @@ Spec: [docs/research/2026-09-02-data-source-policy-design-reassessment.md](resea
 | Canonical identity + CSV grammar + fingerprint | `src/adt/data-source-name.ts` — the ONE normalizer for config, caller roots, parser results, search results, decoded URIs, graph names/aliases and replacement catalog identities |
 | Strict SQL subset + work budget | `src/adt/{sql-source-analyzer,sql-batch-limits}.ts` — pre-parse lexer then `@abaplint/core`; fixed input/batch bounds |
 | Graph classification + lineage | `src/adt/data-source-policy.ts` |
+| Overlapping metadata reads of one decision | `src/adt/active-ddl-reader.ts` — active DDLS, extension catalog, table replacements, searches and graphs; only the reads overlap, the judging order is fixed |
+| Identity of a direct source from repository search hits | `src/adt/direct-source-identity.ts` |
 | Structured TABLE_QUERY builder | `src/adt/table-query.ts` |
 | Enforcement + batch authorization | `src/adt/client.ts` (`runQueryBatch`, `getTableContents`, `runTableQuery`) |
 | ARC-1's own fixed reads | `src/adt/internal-data-operations.ts` |

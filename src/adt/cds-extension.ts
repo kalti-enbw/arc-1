@@ -21,6 +21,7 @@
 
 import { type AccessControlRowReader, select } from './access-control-runtime.js';
 import { canonicalDataSourceName } from './data-source-name.js';
+import { INTERNAL_DATA_OPERATIONS } from './internal-data-operations.js';
 
 /** Any refusal; the caller keeps the extension refusal. */
 export class CdsExtensionError extends Error {
@@ -48,17 +49,64 @@ export interface ViewExtensions {
 
 const name = (row: Record<string, string>, column: string): string => canonicalDataSourceName(row[column] ?? '');
 
+/** The extension catalog of one request: every base view is read once, also when its read starts ahead of its proof. */
+export class ExtensionCatalog {
+  private readonly views = new Map<string, Promise<ViewExtensions>>();
+
+  constructor(
+    private readonly read: AccessControlRowReader,
+    private readonly blockedSources: readonly string[],
+  ) {}
+
+  /** A failure surfaces in the proof that awaits the result. */
+  readExtensions(base: string): Promise<ViewExtensions> {
+    let view = this.views.get(base);
+    if (!view) {
+      view = this.enumerate(base);
+      view.catch(() => undefined);
+      this.views.set(base, view);
+    }
+    return view;
+  }
+
+  private async enumerate(base: string): Promise<ViewExtensions> {
+    const blocked = new Set(this.blockedSources.map((source) => canonicalDataSourceName(source)));
+    if (INTERNAL_DATA_OPERATIONS.extension_lineage.sources.some((table) => blocked.has(table))) {
+      throw refuse('a table the extension proof reads is on the blocklist');
+    }
+    return readExtensions(this.read, base);
+  }
+}
+
+/** Start both reads at once, but report a failure of the first one before a failure of the second. */
+async function readBoth<A, B>(first: Promise<A>, second: Promise<B>): Promise<[A, B]> {
+  second.catch(() => undefined);
+  return [await first, await second];
+}
+
 /** Enumerate the extensions and the sources of a base DDLS from the active catalog. */
-export async function readExtensions(read: AccessControlRowReader, base: string): Promise<ViewExtensions> {
-  const rows = await select(
-    read,
-    'DDDDLSRC',
-    ['DDLNAME', 'SOURCE_TYPE'],
-    [
-      { field: 'PARENTNAME', op: '=', value: base },
-      { field: 'AS4LOCAL', op: '=', value: 'A' },
-    ],
-    MAX_EXTENSION_ROWS,
+async function readExtensions(read: AccessControlRowReader, base: string): Promise<ViewExtensions> {
+  const [rows, objects] = await readBoth(
+    select(
+      read,
+      'DDDDLSRC',
+      ['DDLNAME', 'SOURCE_TYPE'],
+      [
+        { field: 'PARENTNAME', op: '=', value: base },
+        { field: 'AS4LOCAL', op: '=', value: 'A' },
+      ],
+      MAX_EXTENSION_ROWS,
+    ),
+    select(
+      read,
+      'DDLDEPENDENCY',
+      ['OBJECTNAME', 'OBJECTTYPE'],
+      [
+        { field: 'DDLNAME', op: '=', value: base },
+        { field: 'STATE', op: '=', value: 'A' },
+      ],
+      MAX_EXTENSION_ROWS,
+    ),
   );
   if (rows.length === 0) throw refuse(`${base} has no extend view in the catalog`);
   const kind = (rows[0]!.SOURCE_TYPE ?? '').trim();
@@ -69,7 +117,9 @@ export async function readExtensions(read: AccessControlRowReader, base: string)
   if (other) throw refuse(`extension ${name(other, 'DDLNAME')} is of another kind than ${name(rows[0]!, 'DDLNAME')}`);
   const extensions = rows.map((row) => name(row, 'DDLNAME'));
   const sources =
-    kind === 'E' ? await readGeneratedViewSources(read, base, rows.length) : await readEntitySources(read, base);
+    kind === 'E'
+      ? await readGeneratedViewSources(read, base, objects, rows.length)
+      : await readEntitySources(read, base, objects);
   return { kind, extensions, sources };
 }
 
@@ -77,47 +127,39 @@ export async function readExtensions(read: AccessControlRowReader, base: string)
 async function readGeneratedViewSources(
   read: AccessControlRowReader,
   base: string,
+  objects: Record<string, string>[],
   extensions: number,
 ): Promise<string[]> {
-  const views = await select(
-    read,
-    'DDLDEPENDENCY',
-    ['OBJECTNAME'],
-    [
-      { field: 'DDLNAME', op: '=', value: base },
-      { field: 'OBJECTTYPE', op: '=', value: 'VIEW' },
-      { field: 'STATE', op: '=', value: 'A' },
-    ],
-    1,
-  );
+  const views = objects.filter((row) => (row.OBJECTTYPE ?? '').trim() === 'VIEW');
   if (views.length !== 1) throw refuse(`${base} has ${views.length} active SQL views instead of one`);
   const sqlView = name(views[0]!, 'OBJECTNAME');
 
-  const appends = await select(
-    read,
-    'DD27S',
-    ['TABNAME'],
-    [
-      { field: 'VIEWNAME', op: '=', value: sqlView },
-      { field: 'VIEWFIELD', op: '=', value: '.APPEND' },
-      { field: 'AS4LOCAL', op: '=', value: 'A' },
-    ],
-    MAX_EXTENSION_ROWS,
+  const [appends, sources] = await readBoth(
+    select(
+      read,
+      'DD27S',
+      ['TABNAME'],
+      [
+        { field: 'VIEWNAME', op: '=', value: sqlView },
+        { field: 'VIEWFIELD', op: '=', value: '.APPEND' },
+        { field: 'AS4LOCAL', op: '=', value: 'A' },
+      ],
+      MAX_EXTENSION_ROWS,
+    ),
+    select(
+      read,
+      'DD26S',
+      ['TABNAME'],
+      [
+        { field: 'VIEWNAME', op: '=', value: sqlView },
+        { field: 'AS4LOCAL', op: '=', value: 'A' },
+      ],
+      MAX_EXTENSION_ROWS,
+    ),
   );
   if (appends.length !== extensions) {
     throw refuse(`${base} lists ${extensions} extend views but its SQL view has ${appends.length} append views`);
   }
-
-  const sources = await select(
-    read,
-    'DD26S',
-    ['TABNAME'],
-    [
-      { field: 'VIEWNAME', op: '=', value: sqlView },
-      { field: 'AS4LOCAL', op: '=', value: 'A' },
-    ],
-    MAX_EXTENSION_ROWS,
-  );
   if (sources.length === 0) throw refuse(`the SQL view of ${base} has no sources`);
   return [...new Set(sources.map((row) => name(row, 'TABNAME')))];
 }
@@ -127,21 +169,15 @@ async function readGeneratedViewSources(
  * CDS entity, and no SQL view. DDCDS_FROMCLAUSE lists every data source of that entity, including the
  * joins that path fields add; a parameterized source repeats once per parameter.
  */
-async function readEntitySources(read: AccessControlRowReader, base: string): Promise<string[]> {
-  const dependencies = await select(
-    read,
-    'DDLDEPENDENCY',
-    ['OBJECTNAME', 'OBJECTTYPE'],
-    [
-      { field: 'DDLNAME', op: '=', value: base },
-      { field: 'STATE', op: '=', value: 'A' },
-    ],
-    1,
-  );
-  if (dependencies.length !== 1 || (dependencies[0]!.OBJECTTYPE ?? '').trim() !== 'STOB') {
+async function readEntitySources(
+  read: AccessControlRowReader,
+  base: string,
+  objects: Record<string, string>[],
+): Promise<string[]> {
+  if (objects.length !== 1 || (objects[0]!.OBJECTTYPE ?? '').trim() !== 'STOB') {
     throw refuse(`${base} is not a view entity with one active CDS entity`);
   }
-  const entity = name(dependencies[0]!, 'OBJECTNAME');
+  const entity = name(objects[0]!, 'OBJECTNAME');
 
   const sources = await select(
     read,
