@@ -1547,9 +1547,12 @@ Gotchas worth knowing before changing anything here:
   the same traversal checks; `TABLE` is terminal and `CDS_TABLE_FUNCTION` is parsed but refused.
   The parser and evaluator share `CDS_VIEW_KINDS` ([#912 evidence](research/2026-10-04-issue-912-cds-lineage.md)). The exact
   `RELATED_OBJECTS_TREE → RELATED_OBJECTS_ENTRY → DCLS_OBJECT_LIST → DCLS/DL` chain is auxiliary and is
-  validated then dropped from SQL lineage; its presence refuses the query because DCL predicate
-  sources are not proven. Match exact `TYPE` values and exact nesting — never a name *containing*
-  "RELATED"/"DCLS", or an auxiliary-looking subtree could hide a real source. A released view like
+  validated then dropped from SQL lineage. Live 816 lists every access-controlled DDLS of the graph
+  in one tree under the root; an entry naming a descendant's proven DDLS belongs to that node, any
+  other entry to the root. Only an access-controlled root refuses the query, because SAP evaluates
+  only the entry entity's DCL (ABENCDS_ACCESS_CONTROL) and its predicate sources are not proven.
+  Match exact `TYPE` values and exact nesting — never a name *containing* "RELATED"/"DCLS", or an
+  auxiliary-looking subtree could hide a real source. A released view like
   `I_BUSINESSPARTNER` has this branch, and `HAS_DCL=X` means `AC_STATE` is not the only DCL signal.
 - **Set operands are anonymous.** Validate the classic flat UNION list or view-entity binary groups
   before passing all their sources into the normal checks. Count the wrappers against the raw
@@ -1565,8 +1568,8 @@ Gotchas worth knowing before changing anything here:
   chunk count/cumulative characters before parsing, including direct `runQueryBatch` callers.
 - **Implicit reads need active source inspection.** Every CDS graph node must carry a DDLS URI
   identifying its canonical alias; fetch active metadata and source from constructed paths, refuse
-  extended views, DCL access control, implicit-dependency function names and unreviewed function
-  calls. Direct SQL accepts only reviewed table-independent scalar functions. Count active DDLS
+  extended views, an access-controlled root, implicit-dependency function names and unreviewed
+  function calls. Direct SQL accepts only reviewed table-independent scalar functions. Count active DDLS
   GETs in the per-decision metadata budget; never cache across decisions.
 - **Fixtures are real captures.** `tests/fixtures/xml/cds-dependency-graph-*.xml` came from live 750 /
   758 and the sanitized 816 graph supplied in #912; provenance is in the linked research.

@@ -319,7 +319,7 @@ export interface CdsDependencyNode {
   entityName?: string;
   relation?: string;
   databaseExists?: boolean;
-  /** Active-source inspection refuses a view with unproven access-control dependencies. */
+  /** This node's own access control; active-source inspection refuses it on the graph root only. */
   accessControlled: boolean;
   children: CdsDependencyNode[];
 }
@@ -638,13 +638,13 @@ export class DataSourceBlocklistGuard {
   }
 
   private async inspectActiveDdlSources(graph: CdsDependencyNode): Promise<void> {
-    // DCL predicates can read association targets and user-defined aspect sources that are absent
-    // from SAP's SQL graph. Until DCL lineage is proven, an access-controlled view cannot pass.
-    const hasAccessControl = (node: CdsDependencyNode): boolean =>
-      node.accessControlled || node.children.some(hasAccessControl);
-    if (hasAccessControl(graph)) {
+    // SAP applies only the access control of the entry entity read by ABAP SQL; a nested view's
+    // access control is not evaluated (ABENCDS_ACCESS_CONTROL). Inherited conditions are copied into
+    // the entry entity's own role. Its predicates can read association targets and aspect sources
+    // absent from SAP's SQL graph, so an access-controlled root cannot pass until that is proven.
+    if (graph.accessControlled) {
       throw new DataSourceLineageError(
-        'CDS access-control predicate lineage is not proven by the SQL dependency graph',
+        'CDS access-control predicate lineage of the entry entity is not proven by the SQL dependency graph',
       );
     }
     // The evaluator below already refuses an inactive database node before any data POST. Preserve
@@ -793,6 +793,17 @@ function attribute(node: Record<string, unknown>, name: string): string | undefi
   return typeof value === 'string' && value.trim() ? value.trim() : undefined;
 }
 
+/** Canonical DDLS name from a graph URI, or undefined when the URI proves none. */
+function graphDdlsName(uri: string | undefined): string | undefined {
+  const match = uri?.match(/^\/sap\/bc\/adt\/ddic\/ddl\/sources\/([^/?#]+)(?:\/source\/main)?(?:#.*)?$/i);
+  if (!match?.[1]) return undefined;
+  try {
+    return canonicalDataSourceName(decodeURIComponent(match[1]), 'CDS graph DDLS URI');
+  } catch {
+    return undefined;
+  }
+}
+
 function parseProperties(node: Record<string, unknown>): Map<string, string> {
   const properties = firstRecord(node.properties);
   const entries = Array.isArray(properties?.entry) ? properties.entry : properties?.entry ? [properties.entry] : [];
@@ -849,8 +860,16 @@ export function parseCdsDependencyGraph(xml: string, provenTableEntities?: Reado
       throw new DataSourceLineageError(`CDS dependency graph exceeds node limit ${MAX_GRAPH_NODES}`);
   };
 
-  /** Validate one node of the auxiliary access-control chain and everything under it. */
-  const visitAuxiliary = (raw: Record<string, unknown>, expected: string, depth: number): void => {
+  /**
+   * Validate one node of the auxiliary access-control chain and everything under it. Each
+   * RELATED_OBJECTS_ENTRY records the DDLS it names, or undefined when its URI proves none.
+   */
+  const visitAuxiliary = (
+    raw: Record<string, unknown>,
+    expected: string,
+    depth: number,
+    entries: (string | undefined)[],
+  ): void => {
     countNode(depth);
     const properties = parseProperties(raw);
     const declared = properties.get('TYPE')?.trim().toUpperCase();
@@ -874,8 +893,9 @@ export function parseCdsDependencyGraph(xml: string, provenTableEntities?: Reado
         `access-control branch expected ${expected} but found ${declared ?? 'a node with no TYPE'}`,
       );
     }
+    if (expected === 'RELATED_OBJECTS_ENTRY') entries.push(graphDdlsName(attribute(raw, 'uri')));
     const nextExpected = AUXILIARY_CHILD_KIND[expected]!;
-    for (const child of rawChildren(raw)) visitAuxiliary(child, nextExpected, depth + 1);
+    for (const child of rawChildren(raw)) visitAuxiliary(child, nextExpected, depth + 1, entries);
   };
 
   type GraphElement = { raw: Record<string, unknown>; properties: Map<string, string> };
@@ -977,16 +997,11 @@ export function parseCdsDependencyGraph(xml: string, provenTableEntities?: Reado
 
     let ddlSource: string | undefined;
     if ((CDS_VIEW_KINDS as readonly string[]).includes(kind)) {
-      const uri = attribute(raw, 'uri');
       const adtType = attribute(raw, 'type')?.toUpperCase();
-      const sourceMatch = uri?.match(/^\/sap\/bc\/adt\/ddic\/ddl\/sources\/([^/?#]+)(?:\/source\/main)?(?:#.*)?$/i);
-      if (sourceMatch?.[1] && (adtType === 'DDLS/DF' || adtType === 'STOB/DO')) {
-        try {
-          const candidate = canonicalDataSourceName(decodeURIComponent(sourceMatch[1]), 'CDS graph DDLS URI');
-          if (aliases.has(candidate)) ddlSource = candidate;
-        } catch {
-          // A malformed or mismatched identity is refused by active-source inspection.
-        }
+      const candidate = graphDdlsName(attribute(raw, 'uri'));
+      // A malformed or mismatched identity is refused by active-source inspection.
+      if (candidate && aliases.has(candidate) && (adtType === 'DDLS/DF' || adtType === 'STOB/DO')) {
+        ddlSource = candidate;
       }
     }
 
@@ -995,13 +1010,15 @@ export function parseCdsDependencyGraph(xml: string, provenTableEntities?: Reado
     let accessControlled = hasDcl || (accessState !== undefined && !['NA', 'NONE', ''].includes(accessState));
 
     const sources: GraphElement[] = [];
+    const dclEntries: (string | undefined)[] = [];
     for (const child of rawChildren(raw).map(graphElement)) {
       const childType = child.properties.get('TYPE')?.trim().toUpperCase();
       if (childType !== undefined && childType in AUXILIARY_CHILD_KIND) {
-        // A recognized auxiliary branch: validate its exact shape, record that access control is
-        // present, and drop it. It contributes no application data and must never enter lineage.
-        visitAuxiliary(child.raw, childType, depth + 1);
-        accessControlled = true;
+        // A recognized auxiliary branch: validate its exact shape, record its access-control
+        // entries, and drop it. It contributes no application data and must never enter lineage.
+        const before = dclEntries.length;
+        visitAuxiliary(child.raw, childType, depth + 1, dclEntries);
+        if (dclEntries.length === before) dclEntries.push(undefined);
         continue;
       }
       sources.push(child);
@@ -1011,6 +1028,17 @@ export function parseCdsDependencyGraph(xml: string, provenTableEntities?: Reado
     // Deterministic ordering so the same graph always reports the same first blocked path,
     // regardless of the order SAP happens to serialize siblings in.
     children.sort((a, b) => (a.name === b.name ? 0 : a.name < b.name ? -1 : 1));
+
+    // Live 816 lists the access controls of every DDLS in the graph under the root. An entry naming
+    // a descendant's proven DDLS belongs to that descendant; any other entry is this node's own.
+    const subtree = (nodes: CdsDependencyNode[]): CdsDependencyNode[] =>
+      nodes.flatMap((node) => [node, ...subtree(node.children)]);
+    const descendants = dclEntries.length > 0 ? subtree(children) : [];
+    for (const entry of dclEntries) {
+      const owners = entry && entry !== ddlSource ? descendants.filter((node) => node.ddlSource === entry) : [];
+      if (owners.length === 0) accessControlled = true;
+      for (const owner of owners) owner.accessControlled = true;
+    }
 
     const dbExists = properties.get('DB_EXISTS');
     return {

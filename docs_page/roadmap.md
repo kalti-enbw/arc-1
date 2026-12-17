@@ -74,7 +74,7 @@ sequence.
 | [COMPAT-06](#compat-06) | Outbound proxy policy beyond the direct SAP client | P2 | M | Needs research | Compatibility |
 | [COMPAT-07](#compat-07) | CDS view-entity replacement lineage | P2 | S | Needs research | Compatibility |
 | [COMPAT-26](#compat-26) | CDS join-result wrapper lineage | P3 | S | Needs research | Compatibility |
-| [COMPAT-27](#compat-27) | Prove DCL predicate lineage under the data-source blocklist | P2 | M | Needs research | Compatibility |
+| [COMPAT-27](#compat-27) | Prove entry-level DCL predicate lineage under the data-source blocklist | P2 | M | Needs research | Compatibility |
 | [COMPAT-28](#compat-28) | Prove extended CDS view lineage under the data-source blocklist | P2 | M | Needs research | Compatibility |
 | [COMPAT-16](#compat-16) | API-release directory cleanup | P2 | S | Needs research | Compatibility |
 | [COMPAT-17](#compat-17) | Direct package browser release coverage | P2 | S | Needs research | Compatibility |
@@ -351,20 +351,22 @@ have. Validate its exact shape as for set operands, pass its sources into the no
 keep unknown kinds fail-closed.
 
 <a id="compat-27"></a>
-### COMPAT-27 — Prove DCL predicate lineage under the data-source blocklist
+### COMPAT-27 — Prove entry-level DCL predicate lineage under the data-source blocklist
 
 - **Priority / effort / status:** P2 / M / Needs research
 - **Category:** Compatibility
 
-**Remaining gap.** The active blocklist refuses access-controlled CDS views. SAP's SQL dependency
-graph identifies a DCL object but can omit association targets and user-defined aspect sources
-used by its predicate. Allowing such views on graph lineage alone can expose a blocked source
-through result-row presence. The fail-closed refusal protects the boundary but limits standard
-view usability.
+**Remaining gap.** The active blocklist refuses a CDS view whose entry entity, the one the request
+reads directly, has an access control. SAP evaluates only that access control
+([ABENCDS_ACCESS_CONTROL](https://help.sap.com/doc/abapdocu_latest_index_htm/latest/en-US/ABENCDS_ACCESS_CONTROL.html));
+access controls of nested views no longer refuse. SAP's SQL dependency graph identifies a DCL
+object but can omit association targets and user-defined aspect sources used by its predicate.
+Allowing such views on graph lineage alone can expose a blocked source through result-row
+presence. The fail-closed refusal protects the boundary but limits standard view usability.
 
-**Resume with.** Capture active DCL source and association/aspect resolution on representative
-750/758/816 systems. Prove every predicate source and its nested lineage before permitting a
-view; keep incomplete DCL metadata fail-closed.
+**Resume with.** Capture the entry entity's effective DCL conditions, including inherited ones, and
+their association/aspect resolution on representative 750/758/816 systems. Prove every predicate
+source and its nested lineage before permitting a view; keep incomplete DCL metadata fail-closed.
 
 <a id="compat-28"></a>
 ### COMPAT-28 — Prove extended CDS view lineage under the data-source blocklist

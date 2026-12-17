@@ -2304,10 +2304,11 @@ replacement lineage before sending the query, authorizing the whole request once
 chunking splits it. Supported: joins, unions, nested subqueries, CTEs, parameterized CDS roots,
 hierarchy sources, aggregates. Refused: ABAP comments, host expressions, `FOR ALL ENTRIES`, dynamic
 sources, `WITH PRIVILEGED ACCESS`, client override, secondary connections, association/column paths,
-`SELECT SINGLE`, caller `INTO` targets, multiple statements, CDS table functions, access-controlled
-or extended CDS views, and functions with known or unproven implicit data reads. An active CDS source
-with an unreviewed function call and direct SQL scalar functions outside the reviewed
-table-independent subset are also refused.
+`SELECT SINGLE`, caller `INTO` targets, multiple statements, CDS table functions, CDS views whose
+entry entity has an access control, extended CDS views, and functions with known or unproven implicit
+data reads. Access controls of nested views are not evaluated by SAP and do not refuse the query.
+An active CDS source with an unreviewed function call and direct SQL scalar functions outside the
+reviewed table-independent subset are also refused.
 
 Outcomes are four stable codes — `DATA_SOURCE_BLOCKED`, `DATA_POLICY_UNAVAILABLE`,
 `DATA_LINEAGE_UNRESOLVED` and `DATA_SQL_UNSUPPORTED` — each meaning the SAP request was **not

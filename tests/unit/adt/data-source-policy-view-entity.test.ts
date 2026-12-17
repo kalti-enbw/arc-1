@@ -41,6 +41,42 @@ describe('CDS view-entity and projection lineage (#912)', () => {
     ]);
   });
 
+  describe('access-control entries listed under the root', () => {
+    const ownMarker = '<abapsource:entry abapsource:key="HAS_DCL">X</abapsource:entry>\n';
+    // Drop the tree entries from the named one to the end of the tree.
+    const dropEntriesFrom = (xml: string, ddls: string) =>
+      xml.slice(
+        0,
+        xml.indexOf(`<abapsource:elementInfo adtcore:uri="/sap/bc/adt/ddic/ddl/sources/${ddls}" adtcore:name=`),
+      ) + xml.slice(xml.lastIndexOf('</abapsource:elementInfo>', xml.lastIndexOf('</abapsource:elementInfo>') - 1));
+    // The live root without its own markers and tree entry: only nested views are access-controlled.
+    const nestedOnly = dropEntriesFrom(mixedXml, 'z_pv_projection')
+      .replace('>DEFINED<', '>NONE<')
+      .replace(ownMarker, '');
+    const controlled = (xml: string) =>
+      nodes(parseCdsDependencyGraph(xml))
+        .filter((node) => node.accessControlled)
+        .map((node) => node.name);
+
+    it('attributes an entry naming a nested DDLS to that nested node', () => {
+      expect(controlled(nestedOnly)).toEqual(['Z_VE_ROOT', 'Z_VE_INTERFACE']);
+      const treeOnly = nestedOnly.replaceAll('>MASKED<', '>NONE<').replaceAll(ownMarker, '');
+      expect(controlled(treeOnly)).toEqual(['Z_VE_ROOT', 'Z_VE_INTERFACE']);
+    });
+
+    it.each([
+      ['the root DDLS', mixedXml.replace('>DEFINED<', '>NONE<').replace(ownMarker, '')],
+      [
+        'a DDLS outside the graph',
+        nestedOnly.replace('sources/z_ve_root" adtcore:name', 'sources/z_other" adtcore:name'),
+      ],
+      ['no DDLS', nestedOnly.replace('sources/z_ve_root" adtcore:name', 'sources/" adtcore:name')],
+      ['nothing (empty tree)', dropEntriesFrom(nestedOnly, 'z_ve_interface')],
+    ])('counts an entry naming %s as the root access control', (_, xml) => {
+      expect(parseCdsDependencyGraph(xml).accessControlled).toBe(true);
+    });
+  });
+
   it('allows a complete mixed graph and inspects every terminal table for replacements', async () => {
     const graph = mixedGraph();
     const r = resolver(graph);
