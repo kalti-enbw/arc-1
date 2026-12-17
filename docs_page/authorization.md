@@ -164,7 +164,8 @@ proving the exact table-entity name and kind. Entity/DDLS aliases, unavailable
 metadata and other untyped graph shapes remain refused. This proof is bounded to
 64 additional identities per graph and is never cached. Active DDLS inspection is limited to
 64 distinct sources per request and 1,000,000 characters per source. At most five of its metadata and
-source reads run at the same time, within the server-wide SAP concurrency limit. These reads
+source reads, the extension catalog queries and the replacement catalog queries run at the same time,
+within the server-wide SAP concurrency limit. The DDLS reads and extension catalog queries
 share a separate per-request budget of `ARC1_MAX_DATAPREVIEW_RESPONSE_BYTES`, so they do not reduce
 the query's result budget. It does not bypass native
 SAP authorization or permit CDS association paths.
