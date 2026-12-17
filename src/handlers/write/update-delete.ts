@@ -24,12 +24,13 @@ import {
 import { getCachedFeatures } from '../feature-cache.js';
 import { resolveFmDescriptionLanguage } from '../function-parameter-language.js';
 import { CLASS_WRITE_INCLUDES, canonicalTablType, classIncludeUrl } from '../object-types.js';
+import { runPreWriteSyntaxCheck } from '../pre-write-syntax-check.js';
 import { errorResult, type ToolResult, textResult } from '../shared.js';
 import {
+  assertClassMethodLayout,
   isMetadataWriteType,
   mergePreWriteWarnings,
   runPreWriteLint,
-  runPreWriteSyntaxCheck,
   runRapPreflightValidation,
   stripFmParamCommentBlock,
 } from '../write-helpers.js';
@@ -125,6 +126,7 @@ export async function writeActionUpdate(ctx: SapWriteContext): Promise<ToolResul
     return writeMetadataUpdate(ctx, existingPackage);
   }
 
+  assertClassMethodLayout(type, name, source, config);
   const previewSource = dryRun ? await readEditableForPreview(client, srcUrl, expectedSourceHash) : undefined;
 
   // RAP deterministic preflight validation
@@ -192,6 +194,7 @@ export async function writeActionUpdate(ctx: SapWriteContext): Promise<ToolResul
       config,
       checkOverride,
       dryRun ? previewReadOptions() : undefined,
+      ctx.preWriteCheck,
     );
     return candidate;
   };
