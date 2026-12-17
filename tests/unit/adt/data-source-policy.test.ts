@@ -19,6 +19,8 @@ import {
   ALLOWED_TREE,
   acmQuery,
   acmTables,
+  addPfcgMapping,
+  dd08b,
 } from '../../helpers/acm-runtime.js';
 
 const fixturesDir = join(import.meta.dirname, '../../fixtures/xml');
@@ -531,7 +533,7 @@ describe('merged access-control runtime condition of an entry entity', () => {
 
   it('allows every whitelisted node and leaf form through fixed single-table reads', async () => {
     const { run, statements } = prove(acmTables(E));
-    await expect(run).resolves.toBeUndefined();
+    await expect(run).resolves.toEqual([]);
     expect(statements.map((sql) => sql.match(/FROM (\S+)/)?.[1])).toEqual([
       'ACMRTHEADER',
       'ACMENTITYSTATUS',
@@ -555,7 +557,7 @@ describe('merged access-control runtime condition of an entry entity', () => {
     ];
     const tables = acmTables(E, tree);
     expect(tables.ACMACCONDITION!.map((row) => row.COMP_OPER)).toEqual(['IS NOT INI', 'IS NOT NUL', 'NOT BETWEE']);
-    await expect(prove(tables).run).resolves.toBeUndefined();
+    await expect(prove(tables).run).resolves.toEqual([]);
   });
 
   it.each([
@@ -564,7 +566,7 @@ describe('merged access-control runtime condition of an entry entity', () => {
     ['an SACF check', 'SACF_CHECK_IN_USE( NAME => SIT2_TYPE, OBJECT => S_SITNTYPE ) IS NOT INITIAL', 'IS NOT INITIAL'],
     ['an optional element', 'OPTIONAL_ELEMENT_EXISTS( NAME => _TOSELFOPTIONALFALSE ) IS NOT INITIAL', 'IS NOT INITIAL'],
   ] as const)('admits %s, which SAP evaluates from the system state', async (_, cond, op) => {
-    await expect(prove(withLeaf({ path: 'FIELDVIEW', op, cond })).run).resolves.toBeUndefined();
+    await expect(prove(withLeaf({ path: 'FIELDVIEW', op, cond })).run).resolves.toEqual([]);
   });
 
   it.each([
@@ -588,21 +590,15 @@ describe('merged access-control runtime condition of an entry entity', () => {
       '?=',
     ],
   ] as const)('admits an SACF scenario on %s', async (_, path, cond, op) => {
-    await expect(prove(withLeaf({ path, aspect: 'PFCG_AUTH', op, cond })).run).resolves.toBeUndefined();
+    await expect(prove(withLeaf({ path, aspect: 'PFCG_AUTH', op, cond })).run).resolves.toEqual([]);
   });
 
   it('admits an element whose name contains SCENARIO', async () => {
     const leaf: AcmNode = { path: 'FIELDVIEW', op: '=', cond: "VALIDATIONSCENARIOID = 'FINCS'" };
-    await expect(prove(withLeaf(leaf)).run).resolves.toBeUndefined();
+    await expect(prove(withLeaf(leaf)).run).resolves.toEqual([]);
   });
 
   it.each([
-    [
-      'an association path',
-      "( _SUPPLIER.AUTHORIZATIONGROUP ) ?= ASPECT PFCG_AUTH( F_BKPF_BEK, BRGRU, ACTVT = '03' )",
-      { path: 'PATHVIEW', aspect: 'PFCG_AUTH', op: '?=' },
-      /association path/,
-    ],
     [
       'a user-defined aspect',
       '( RESPONSIBLE ) = ASPECT USER_BUSINESS_PARTNER_NUMBER',
@@ -610,16 +606,34 @@ describe('merged access-control runtime condition of an entry entity', () => {
       /user-defined aspect/,
     ],
     [
-      'a PFCG mapping',
-      "( { PARTNER } ) = ASPECT PFCG_AUTH( B_BUP_DCPD, PFCG_MAPPING = I_BPAUTH, ACTVT = '03' )",
-      { aspect: 'PFCG_AUTH' },
-      /mapping/,
+      'a configuration function off an own element',
+      "CUSTOM_CONFIGURATION_VALUES( ENTITY => I_CONFIG, FIELD => VALUE, QUANTIFIER => EXISTS ) = 'X'",
+      { path: 'NOVIEW' },
+      /configuration function/,
     ],
     [
-      'a DCL function',
-      "CUSTOM_CONFIGURATION_VALUES( ENTITY => I_CONFIG, FIELD => VALUE, QUANTIFIER => EXISTS ) = 'X'",
+      'a configuration function whose operator differs from the text',
+      "CUSTOM_CONFIGURATION_VALUES( ENTITY => I_CONFIG, FIELD => VALUE ) = 'X'",
+      { op: '<>' },
+      /configuration function/,
+    ],
+    [
+      'a configuration function with a further argument',
+      "CUSTOM_CONFIGURATION_VALUES( ENTITY => I_CONFIG, FIELD => VALUE, PARAMETERS => P_X ) = 'X'",
       {},
-      /function/,
+      /uses a function/,
+    ],
+    [
+      'a configuration function compared with an element',
+      'CUSTOM_CONFIGURATION_VALUES( ENTITY => I_CONFIG, FIELD => VALUE ) = COMPANYCODE',
+      {},
+      /uses a function/,
+    ],
+    [
+      'a configuration function followed by another condition',
+      "CUSTOM_CONFIGURATION_VALUES( ENTITY => I_CONFIG, FIELD => VALUE ) = 'X' OR CONTEXT_NODE_EXISTS( NAME => N ) = 'X'",
+      {},
+      /uses a function/,
     ],
     [
       'a system-state function with an object it does not take',
@@ -669,18 +683,12 @@ describe('merged access-control runtime condition of an entry entity', () => {
       { aspect: 'PFCG_AUTH' },
       /not a whitelisted/,
     ],
-    [
-      'a scenario together with a PFCG mapping',
-      "( { PARTNER } ) = ASPECT PFCG_AUTH( B_X IN SCENARIO S_Y, PFCG_MAPPING = I_BPAUTH, ACTVT = '03' )",
-      { aspect: 'PFCG_AUTH' },
-      /mapping/,
-    ],
     ['an enumeration constant', 'STATUS = #ZSTATUS.#ACTIVE', {}, /enumeration/],
     [
       'a quantifier on an own element',
       "ALL ( CATEGORY ) = ASPECT PFCG_AUTH( M_X, CAT, ACTVT = '03' )",
       { aspect: 'PFCG_AUTH', quantifier: 'ALL' },
-      /quantifier/,
+      /quantifier other than ALL or EXISTS/,
     ],
     [
       'runtime inheritance',
@@ -764,7 +772,7 @@ describe('merged access-control runtime condition of an entry entity', () => {
   it('accepts a header generated in the same instant as its role', async () => {
     const tables = acmTables(E);
     tables.ACMROLE![0]!.CREATED_AT = ACM_CHANGED_AT;
-    await expect(prove(tables).run).resolves.toBeUndefined();
+    await expect(prove(tables).run).resolves.toEqual([]);
   });
 
   const inherit = (tables: AcmTables, child: string, parent: string, via: 'entity' | 'role', createdAt: string) => {
@@ -781,7 +789,7 @@ describe('merged access-control runtime condition of an entry entity', () => {
     const current = acmTables(E);
     inherit(current, E, 'I_PARENT', via, '20230324070000.0000000 ');
     inherit(current, 'I_PARENT', 'I_GRANDPARENT', via, '20230324060000.0000000 ');
-    await expect(prove(current).run).resolves.toBeUndefined();
+    await expect(prove(current).run).resolves.toEqual([]);
     const stale = acmTables(E);
     inherit(stale, E, 'I_PARENT', via, '20230324070000.0000000 ');
     inherit(stale, 'I_PARENT', 'I_GRANDPARENT', via, '20230324073500.0000000 ');
@@ -808,5 +816,381 @@ describe('merged access-control runtime condition of an entry entity', () => {
       return { columns: result.columns.slice(1), rows: result.rows };
     });
     await expect(partial).rejects.toThrow(/omitted a requested column/);
+  });
+
+  describe('PFCG mappings', () => {
+    const company =
+      "( { COMPANYCODE } ) = ASPECT PFCG_AUTH( F_CC_HIER, PFCG_MAPPING = I_COMPANYCODEHIERAUTH, ACTVT = '03' )";
+    const mapped = (cond: string, shape: Partial<Extract<AcmNode, { path: string }>> = {}): AcmTables => {
+      const tables = withLeaf({ path: 'FIELDVIEW', aspect: 'PFCG_AUTH', op: '=', ...shape, cond });
+      addPfcgMapping(tables, 'I_COMPANYCODEHIERAUTH', 'F_CC_HIER', 'I_COMPANYCODEHIERSUBTREE');
+      return tables;
+    };
+    const subtree = { path: 'I_COMPANYCODEHIERAUTH', entity: 'I_COMPANYCODEHIERSUBTREE', origin: 'mapping' };
+
+    it('returns the data source of a mapping and reads only the mapping and its policy', async () => {
+      const { run, statements } = prove(mapped(company));
+      await expect(run).resolves.toEqual([subtree]);
+      expect(statements.slice(-2)).toEqual([
+        "SELECT NAME, PARENT_ID, PARENT_TYPE, AUTH_OBJECT, SACF_SCENARIO, MAPPING_VIEW_ENTITYNAME, DATASOURCE_NAME FROM ACMPFCGMAPPING WHERE NAME IN ('I_COMPANYCODEHIERAUTH')",
+        expect.stringMatching(/^SELECT ID, CREATED_AT FROM ACMAGGREGATE WHERE ID IN \('AC0A0+1'\)$/),
+      ]);
+    });
+
+    it.each([
+      [
+        'a mapped group next to a plain field',
+        "( { PROFITCENTER, CONTROLLINGAREA }, GLACCOUNT ) = ASPECT PFCG_AUTH( F_CC_HIER, PFCG_MAPPING = I_COMPANYCODEHIERAUTH, KSTAR, ACTVT = '03' )",
+      ],
+      [
+        'a mapping within an SACF scenario',
+        "( { COMPANYCODE } ) = ASPECT PFCG_AUTH( F_CC_HIER IN SCENARIO S_Y, PFCG_MAPPING = I_COMPANYCODEHIERAUTH, ACTVT = '03' )",
+      ],
+      [
+        'a mapping without further fields',
+        '( { COMPANYCODE } ) = ASPECT PFCG_AUTH( F_CC_HIER, PFCG_MAPPING = I_COMPANYCODEHIERAUTH )',
+      ],
+    ])('admits %s', async (_, cond) => {
+      await expect(prove(mapped(cond)).run).resolves.toEqual([subtree]);
+    });
+
+    it('returns a path target and a mapping source of one leaf, each once', async () => {
+      const cond =
+        "( { _ACCESSCONTROLSOURCE.BUSINESSPARTNER } ) = ASPECT PFCG_AUTH( B_BUP_DCPD, PFCG_MAPPING = I_BPDATACONTROLLERAUTH, ACTVT = '03' )";
+      const tables = acmTables(E, [
+        { logic: 'OR', arity: 2 },
+        { path: 'PATHVIEW', aspect: 'PFCG_AUTH', op: '=', cond },
+        { path: 'PATHVIEW', aspect: 'PFCG_AUTH', op: '=', cond: cond.replace('CONTROLLERAUTH', 'CONTROLLERPRPSAUTH') },
+      ]);
+      tables.DD08B = [dd08b(E, '_ACCESSCONTROLSOURCE', 'I_BUSINESSPARTNER')];
+      addPfcgMapping(tables, 'I_BPDATACONTROLLERAUTH', 'B_BUP_DCPD', 'I_BPDATACONTROLLERUSAGE');
+      addPfcgMapping(tables, 'I_BPDATACONTROLLERPRPSAUTH', 'B_BUP_DCPD', 'I_BPDATACONTROLLERUSAGE');
+      await expect(prove(tables).run).resolves.toEqual([
+        { path: '_ACCESSCONTROLSOURCE', entity: 'I_BUSINESSPARTNER' },
+        { path: 'I_BPDATACONTROLLERAUTH', entity: 'I_BPDATACONTROLLERUSAGE', origin: 'mapping' },
+      ]);
+    });
+
+    it.each([
+      ['a group without a mapping', "( { COMPANYCODE } ) = ASPECT PFCG_AUTH( F_CC_HIER, BUKRS, ACTVT = '03' )"],
+      [
+        'a mapping without a group',
+        "( COMPANYCODE ) = ASPECT PFCG_AUTH( F_CC_HIER, PFCG_MAPPING = I_COMPANYCODEHIERAUTH, ACTVT = '03' )",
+      ],
+      [
+        'two groups',
+        '( { COMPANYCODE }, { LEDGER } ) = ASPECT PFCG_AUTH( F_CC_HIER, PFCG_MAPPING = I_COMPANYCODEHIERAUTH )',
+      ],
+      [
+        'two mappings',
+        '( { COMPANYCODE } ) = ASPECT PFCG_AUTH( F_CC_HIER, PFCG_MAPPING = I_COMPANYCODEHIERAUTH, PFCG_MAPPING = I_X )',
+      ],
+      [
+        'a nested group',
+        '( { { COMPANYCODE } } ) = ASPECT PFCG_AUTH( F_CC_HIER, PFCG_MAPPING = I_COMPANYCODEHIERAUTH )',
+      ],
+      [
+        'a mapping name as literal',
+        "( { COMPANYCODE } ) = ASPECT PFCG_AUTH( F_CC_HIER, PFCG_MAPPING = 'I_COMPANYCODEHIERAUTH' )",
+      ],
+    ])('refuses %s', async (_, cond) => {
+      await refusal(mapped(cond), /not a whitelisted/);
+    });
+
+    it('refuses a mapping compared with ?=', async () => {
+      await refusal(mapped(company.replace(') =', ') ?='), { op: '?=' }), /not a whitelisted/);
+    });
+
+    it.each([
+      [
+        'a mapping missing from the policies',
+        (t: AcmTables): void => {
+          t.ACMPFCGMAPPING = [];
+        },
+        /mapping I_COMPANYCODEHIERAUTH is missing/,
+      ],
+      [
+        'an ambiguous mapping',
+        (t: AcmTables): void => addPfcgMapping(t, 'I_COMPANYCODEHIERAUTH', 'F_CC_HIER', 'I_OTHER'),
+        /is ambiguous/,
+      ],
+      [
+        'another authorization object',
+        (t: AcmTables): void => {
+          t.ACMPFCGMAPPING![0]!.AUTH_OBJECT = 'F_OTHER';
+        },
+        /not a plain data-source mapping/,
+      ],
+      [
+        'an SACF scenario on the mapping',
+        (t: AcmTables): void => {
+          t.ACMPFCGMAPPING![0]!.SACF_SCENARIO = 'S_Y';
+        },
+        /not a plain data-source mapping/,
+      ],
+      [
+        'a mapping view',
+        (t: AcmTables): void => {
+          t.ACMPFCGMAPPING![0]!.MAPPING_VIEW_ENTITYNAME = 'I_VIEW';
+        },
+        /not a plain data-source mapping/,
+      ],
+      [
+        'another parent type',
+        (t: AcmTables): void => {
+          t.ACMPFCGMAPPING![0]!.PARENT_TYPE = 'ROLE';
+        },
+        /not a plain data-source mapping/,
+      ],
+      [
+        'an invalid data source',
+        (t: AcmTables): void => {
+          t.ACMPFCGMAPPING![0]!.DATASOURCE_NAME = '';
+        },
+        /not an access-control artifact name/,
+      ],
+      [
+        'a missing policy',
+        (t: AcmTables): void => {
+          t.ACMAGGREGATE = [];
+        },
+        /access policy of PFCG mapping I_COMPANYCODEHIERAUTH is missing/,
+      ],
+      [
+        'a policy newer than the header',
+        (t: AcmTables): void => {
+          t.ACMAGGREGATE![0]!.CREATED_AT = '20230324070447.4863521 ';
+        },
+        /older than a PFCG mapping policy/,
+      ],
+    ] as const)('refuses %s', async (_, change, reason) => {
+      const tables = mapped(company);
+      change(tables);
+      await refusal(tables, reason);
+    });
+
+    it('admits a policy created in the same instant as the header', async () => {
+      const tables = mapped(company);
+      tables.ACMAGGREGATE![0]!.CREATED_AT = ACM_CHANGED_AT;
+      await expect(prove(tables).run).resolves.toEqual([subtree]);
+    });
+
+    it('refuses more than 16 mappings', async () => {
+      const leaves: AcmNode[] = Array.from({ length: 17 }, (_, index) => ({
+        path: 'FIELDVIEW',
+        aspect: 'PFCG_AUTH',
+        op: '=',
+        cond: `( { COMPANYCODE } ) = ASPECT PFCG_AUTH( F_CC_HIER, PFCG_MAPPING = I_MAP_${index} )`,
+      }));
+      await refusal(acmTables(E, [{ logic: 'OR', arity: 17 }, ...leaves]), /more than 16 PFCG mappings/);
+    });
+  });
+
+  describe('configuration functions', () => {
+    const configured = (entity: string, rest = ', QUANTIFIER => EXISTS'): AcmNode => ({
+      path: 'FIELDVIEW',
+      op: '=',
+      cond: `CUSTOM_CONFIGURATION_VALUES( ENTITY => ${entity}, FIELD => CONFIG_VALUE${rest} ) = 'X'`,
+    });
+    const source = (entity: string) => ({
+      path: 'CUSTOM_CONFIGURATION_VALUES',
+      entity,
+      origin: 'configuration',
+    });
+
+    it('returns each configuration entity once, without further reads', async () => {
+      const tree = [
+        { logic: 'OR', arity: 3 },
+        configured('I_CONFIG'),
+        configured('/NS/CONFIG'),
+        configured('I_CONFIG'),
+      ];
+      const { run, statements } = prove(acmTables(E, tree as AcmNode[]));
+      await expect(run).resolves.toEqual([source('I_CONFIG'), source('/NS/CONFIG')]);
+      expect(statements).toHaveLength(9);
+    });
+
+    it.each(['', ', QUANTIFIER => ALL'])('admits the arguments "%s"', async (rest) => {
+      await expect(prove(withLeaf(configured('I_CONFIG', rest))).run).resolves.toEqual([source('I_CONFIG')]);
+    });
+
+    it('refuses more than 16 configuration entities', async () => {
+      const leaves = Array.from({ length: 17 }, (_, index) => configured(`I_CONFIG_${index}`));
+      await refusal(acmTables(E, [{ logic: 'OR', arity: 17 }, ...leaves]), /more than 16 configuration entities/);
+    });
+  });
+
+  it('refuses a truncated condition text', async () => {
+    const tables = acmTables(E);
+    tables.ACMACCONDITION![0]!.COND_CANON_EXTUSE = 'X';
+    await refusal(tables, /truncated condition text/);
+  });
+
+  describe('association paths', () => {
+    const path = (cond: string, shape: Partial<Extract<AcmNode, { path: string }>> = {}): AcmNode => ({
+      path: 'PATHVIEW',
+      op: '=',
+      ...shape,
+      cond,
+    });
+    const withPath = (leaf: AcmNode, rows: ReturnType<typeof dd08b>[]): AcmTables => ({
+      ...withLeaf(leaf),
+      DD08B: rows,
+    });
+    const supplier = [dd08b(E, '_SUPPLIER', 'I_SUPPLIER')];
+
+    it.each([
+      [
+        'a to-one path compared with the caller authorization',
+        path("( _SUPPLIER.AUTHORIZATIONGROUP ) ?= ASPECT PFCG_AUTH( F_BKPF_BEK, BRGRU, ACTVT = '03' )", {
+          aspect: 'PFCG_AUTH',
+          op: '?=',
+        }),
+        supplier,
+        [{ path: '_SUPPLIER', entity: 'I_SUPPLIER' }],
+      ],
+      [
+        'a prefix-renamed path from inherited conditions',
+        path("( /SAP/1__SUPPLIER.AUTHORIZATIONGROUP ) ?= ASPECT PFCG_AUTH( F_BKPF_BEK, BRGRU, ACTVT = '03' )", {
+          aspect: 'PFCG_AUTH',
+          op: '?=',
+        }),
+        [dd08b(E, '/SAP/1__SUPPLIER', 'I_SUPPLIER')],
+        [{ path: '/SAP/1__SUPPLIER', entity: 'I_SUPPLIER' }],
+      ],
+      [
+        'own elements and paths in one authorization',
+        path(
+          "( SALESORGANIZATION, _SERVICEDOCUMENT.SALESOFFICE, _SERVICEDOCUMENT.SALESGROUP ) ?= ASPECT PFCG_AUTH( CRMS4_SLSO, VKORG, VKBUR, VKGRP, ACTVT = '03' )",
+          { aspect: 'PFCG_AUTH', op: '?=' },
+        ),
+        [dd08b(E, '_SERVICEDOCUMENT', 'I_SRVCDOCBYDOCUMENTTYPE', 'W')],
+        [{ path: '_SERVICEDOCUMENT', entity: 'I_SRVCDOCBYDOCUMENTTYPE' }],
+      ],
+      [
+        'a path checked in an SACF scenario',
+        path(
+          "( _TYPE.SITNANCHOROBJECTSOT ) = ASPECT PFCG_AUTH( S_SITNTYPE IN SCENARIO SIT2_TYPE, SITAOSOT, ACTVT = '03' )",
+          {
+            aspect: 'PFCG_AUTH',
+          },
+        ),
+        [dd08b(E, '_TYPE', 'I_SITNTYPE')],
+        [{ path: '_TYPE', entity: 'I_SITNTYPE' }],
+      ],
+      [
+        'a path compared with the user aspect',
+        path('_CURRENTCOSTCENTER.COSTCTRRESPONSIBLEUSER = ASPECT USER', { aspect: 'USER' }),
+        [dd08b(E, '_CURRENTCOSTCENTER', 'I_COSTCENTER')],
+        [{ path: '_CURRENTCOSTCENTER', entity: 'I_COSTCENTER' }],
+      ],
+      [
+        'a filtered two-step path',
+        path(
+          "_FIXEDASSET._FIXEDASSETASSGMT[ 1: VALIDITYENDDATE >= $SESSION.SYSTEM_DATE AND VALIDITYSTARTDATE <= $SESSION.SYSTEM_DATE ].COSTCENTER = ''",
+        ),
+        [dd08b(E, '_FIXEDASSET', 'I_FIXEDASSET'), dd08b('I_FIXEDASSET', '_FIXEDASSETASSGMT', 'I_FIXEDASSETASSGMT')],
+        [
+          { path: '_FIXEDASSET', entity: 'I_FIXEDASSET' },
+          { path: '_FIXEDASSET._FIXEDASSETASSGMT', entity: 'I_FIXEDASSETASSGMT' },
+        ],
+      ],
+      [
+        'a path parameterized with the session',
+        path("_CHARACTERISTIC( P_KEYDATE : $SESSION.SYSTEM_DATE ).CHARCMAINTAUTHGRP = ''"),
+        [dd08b(E, '_CHARACTERISTIC', 'I_CLFNCHARACTERISTICFORKEYDATE', 'R')],
+        [{ path: '_CHARACTERISTIC', entity: 'I_CLFNCHARACTERISTICFORKEYDATE' }],
+      ],
+      [
+        'an ALL quantifier over a path',
+        path("ALL ( _CHANGEREQUESTLOG.SALESDOCUMENTTYPE ) = ASPECT PFCG_AUTH( V_VBAK_AAT, AUART, ACTVT = '03' )", {
+          aspect: 'PFCG_AUTH',
+          quantifier: 'ALL',
+        }),
+        [dd08b(E, '_CHANGEREQUESTLOG', 'I_CHANGEREQUESTLOG')],
+        [{ path: '_CHANGEREQUESTLOG', entity: 'I_CHANGEREQUESTLOG' }],
+      ],
+      [
+        'an EXISTS quantifier over a path to a table',
+        path('EXISTS _WORKITEM._TASKRECIPIENT.WORKFLOWTASKRECIPIENT = $SESSION.USER', { quantifier: 'EXISTS' }),
+        [dd08b(E, '_WORKITEM', 'I_WORKITEM'), dd08b('I_WORKITEM', '_TASKRECIPIENT', 'SWWUSERWI', 'T')],
+        [
+          { path: '_WORKITEM', entity: 'I_WORKITEM' },
+          { path: '_WORKITEM._TASKRECIPIENT', entity: 'SWWUSERWI' },
+        ],
+      ],
+    ] as const)('returns the targets of %s', async (_, leaf, rows, targets) => {
+      const { run, statements } = prove(withPath(leaf, [...rows]));
+      await expect(run).resolves.toEqual(targets);
+      const sources = new Set(rows.map((row) => row.STRUCOBJN));
+      expect(statements.filter((sql) => sql.includes('FROM DD08B'))).toHaveLength(sources.size);
+    });
+
+    it('resolves an inherited path through the entry entity, not the inheritance source', async () => {
+      const leaf = path('( _SUPPLIER.AUTHORIZATIONGROUP ) ?= ASPECT PFCG_AUTH( F_BKPF_BEK, BRGRU )', {
+        aspect: 'PFCG_AUTH',
+        op: '?=',
+      });
+      const rows = [dd08b('I_GLACCOUNTLINEITEM', '_SUPPLIER', 'I_OTHERSUPPLIER'), ...supplier];
+      await expect(prove(withPath(leaf, rows)).run).resolves.toEqual([{ path: '_SUPPLIER', entity: 'I_SUPPLIER' }]);
+      await refusal(
+        withPath(leaf, rows.slice(0, 1)),
+        /association _SUPPLIER of ZARC1_ACM_ENTITY is not in the catalog/,
+      );
+    });
+
+    const deep = `${Array.from({ length: 9 }, (_, i) => `_A${i}`).join('.')}.X = 'A'`;
+    const wide = `( ${Array.from({ length: 33 }, (_, i) => `_A${i}.X`).join(', ')} ) = ASPECT PFCG_AUTH( S_X, F )`;
+    it.each([
+      ['an association missing from the catalog', path("_SUPPLIER.X = 'A'"), [], /not in the catalog/],
+      [
+        'an ambiguous association',
+        path("_SUPPLIER.X = 'A'"),
+        [...supplier, { ...supplier[0]!, NODENAME: '.NODE2' }],
+        /ambiguous/,
+      ],
+      ['an abstract target', path("_SUPPLIER.X = 'A'"), [dd08b(E, '_SUPPLIER', 'I_ABSTRACT', 'A')], /targets kind A/],
+      ['a hierarchy target', path("_SUPPLIER.X = 'A'"), [dd08b(E, '_SUPPLIER', 'I_HIERARCHY', 'H')], /targets kind H/],
+      ['a filter with a nested path', path("_SUPPLIER[ _BANK.COUNTRY = 'DE' ].X = 'A'"), supplier, /not a whitelisted/],
+      [
+        'a filter comparing elements',
+        path("_SUPPLIER[ CREATEDBY = CHANGEDBY ].X = 'A'"),
+        supplier,
+        /not a whitelisted/,
+      ],
+      ['a filter with a function', path("_SUPPLIER[ UPPER( NAME ) = 'A' ].X = 'A'"), supplier, /not a whitelisted/],
+      ['a parameter from an element', path("_SUPPLIER( P_DATE : POSTINGDATE ).X = 'A'"), supplier, /not a whitelisted/],
+      ['a parameter from the caller', path("_SUPPLIER( P_DATE : $PARAMETERS.P_DATE ).X = 'A'"), supplier, /parameter/],
+      ['a filter on the compared element', path("_SUPPLIER.X[ Y = 'B' ] = 'A'"), supplier, /not a whitelisted/],
+      [
+        'a bypass clause on a path',
+        path("ALL _SUPPLIER.X BYPASS WHEN IS INITIAL = 'A'", { quantifier: 'ALL' }),
+        supplier,
+        /not a whitelisted/,
+      ],
+      ['a path leaf without a path', path("COMPANYCODE = '1000'"), supplier, /not a whitelisted/],
+      [
+        'a path on an own-element leaf',
+        path("_SUPPLIER.X = 'A'", { path: 'FIELDVIEW' }),
+        supplier,
+        /not a whitelisted/,
+      ],
+      ['an unknown quantifier', path("SOME _SUPPLIER.X = 'A'", { quantifier: 'SOME' }), supplier, /quantifier/],
+      ['a path deeper than the step limit', path(deep), [], /more than 8 associations/],
+      [
+        'more associations than the resolution limit',
+        path(wide, { aspect: 'PFCG_AUTH' }),
+        Array.from({ length: 33 }, (_, i) => dd08b(E, `_A${i}`, `I_A${i}`)),
+        /exceed 32 associations/,
+      ],
+    ] as const)('refuses %s', async (_, leaf, rows, reason) => {
+      await refusal(withPath(leaf, [...rows]), reason);
+    });
+
+    it('refuses a quantifier that differs between runtime and condition', async () => {
+      const tables = withPath(path("ALL _SUPPLIER.X = 'A'", { quantifier: 'ALL' }), supplier);
+      tables.ACMRTCOND![2]!.QUANTIFIER = 'EXISTS';
+      await refusal(tables, /inconsistent/);
+    });
   });
 });

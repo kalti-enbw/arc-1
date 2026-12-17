@@ -3,7 +3,15 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { AdtApiError } from '../../../src/adt/errors.js';
 import { unrestrictedSafetyConfig } from '../../../src/adt/safety.js';
 import { logger } from '../../../src/server/logger.js';
-import { type AcmTables, ALLOWED_TREE, acmPreviewXml, acmQuery, acmTables } from '../../helpers/acm-runtime.js';
+import {
+  type AcmNode,
+  type AcmTables,
+  acmPreviewXml,
+  acmQuery,
+  acmTables,
+  addPfcgMapping,
+  dd08b,
+} from '../../helpers/acm-runtime.js';
 import { mockResponse } from '../../helpers/mock-fetch.js';
 
 const mockFetch = vi.fn();
@@ -33,8 +41,8 @@ const calls = [
   ['TABLE_CONTENTS', (c: InstanceType<typeof AdtClient>) => c.getTableContents('SCARR')],
 ] as const;
 const posts = () => mockFetch.mock.calls.filter(([, opts]) => opts.method === 'POST');
-const appPosts = () => posts().filter(([, opts]) => !/FROM (DD02L AS d|ACM)/.test(String(opts.body)));
-const acmPosts = () => posts().filter(([, opts]) => /^SELECT .* FROM ACM/s.test(String(opts.body)));
+const appPosts = () => posts().filter(([, opts]) => !/FROM (DD02L AS d|ACM|DD08B)/.test(String(opts.body)));
+const acmPosts = () => posts().filter(([, opts]) => /^SELECT .* FROM (ACM|DD08B)/s.test(String(opts.body)));
 function client(blockedDataSources = ['USR02'], maxDataPreviewResponseBytes = 2 * 1024 * 1024) {
   const c = new AdtClient({
     baseUrl: 'http://sap:8000',
@@ -603,23 +611,38 @@ describe('entry-level CDS access control through the real client', () => {
     ['/ARC/DEMO_MANAGED_ROOT_PROJ', namespaced, ['%2farc%2fdemo_managed_root_was'], 'DEMO_TAB_ROOT_3'],
   ] as const;
 
-  function dclClient(root: string, graphXml: string, blocked: string[], acm: AcmTables = {}, acmStatus = 200) {
+  /** `targets` maps further CDS entities, such as access-control path targets, to their graphs. */
+  function dclClient(
+    root: string,
+    graphXml: string,
+    blocked: string[],
+    acm: AcmTables = {},
+    acmStatus = 200,
+    targets: Record<string, string> = {},
+  ) {
     const c = client(blocked);
-    vi.spyOn(c, 'searchObject').mockResolvedValue([
-      {
-        objectName: root,
-        objectType: 'STOB/DO',
-        uri: `/sap/bc/adt/ddic/ddl/sources/${encodeURIComponent(root.toLowerCase())}/source/main#name=${root}`,
-        packageName: '$TMP',
-        description: '',
-      },
-    ]);
+    vi.spyOn(c, 'searchObject').mockImplementation(async (name: string) =>
+      name === root || targets[name]
+        ? [
+            {
+              objectName: name,
+              objectType: 'STOB/DO',
+              uri: `/sap/bc/adt/ddic/ddl/sources/${encodeURIComponent(name.toLowerCase())}/source/main#name=${name}`,
+              packageName: '$TMP',
+              description: '',
+            },
+          ]
+        : [],
+    );
     catalogBody = replacement;
     const fallback = mockFetch.getMockImplementation()!;
     mockFetch.mockImplementation(async (url: string, opts: RequestInit) => {
       const path = String(url);
-      if (path.includes('/graphdata')) return mockResponse(200, graphXml);
-      if (/^SELECT .* FROM ACM/s.test(String(opts.body))) {
+      if (path.includes('/graphdata')) {
+        const ddls = new URL(path).searchParams.get('ddlsourceName') ?? '';
+        return mockResponse(200, targets[ddls] ?? graphXml);
+      }
+      if (/^SELECT .* FROM (ACM|DD08B)/s.test(String(opts.body))) {
         return mockResponse(acmStatus, acmPreviewXml(acmQuery(acm, String(opts.body))));
       }
       if (!path.includes('/source/main')) return fallback(url, opts);
@@ -672,25 +695,230 @@ describe('entry-level CDS access control through the real client', () => {
     },
   );
 
-  it('refuses an association path in the entry condition before any data POST', async () => {
-    const [root, xml, nested] = shapes[0];
-    const path = {
-      path: 'PATHVIEW',
-      aspect: 'PFCG_AUTH',
-      op: '?=',
-      cond: '( _SUPPLIER.AUTHGROUP ) ?= ASPECT PFCG_AUTH( F_X, BRGRU )',
-    };
-    const c = dclClient(
-      root,
-      own(root, xml, nested),
-      ['USR02'],
-      acmTables(root, [{ logic: 'OR', arity: 2 }, ALLOWED_TREE[1]!, path]),
-    );
-    await expect(c.runQuery(`SELECT * FROM ${root}`, 1)).rejects.toMatchObject({
-      code: 'DATA_LINEAGE_UNRESOLVED',
-      reason: expect.stringContaining('leaf 3 follows an association path'),
+  // Recorded 816 shapes: the `_Supplier` leaf of I_JournalEntryItem (own role) and of
+  // I_OperationalAcctgDocItem (inherited from I_GLAccountLineItem), and the DD08B rows of each entity.
+  const entityGraph = (entity: string, table: string) =>
+    fixture('cds-dependency-graph-758-view-entity')
+      .replace(/demo_cds_spfli_entity/g, entity.toLowerCase())
+      .replace(/DEMO_CDS_SPFLI_ENTITY/g, entity)
+      .replace(/spfli/g, table.toLowerCase())
+      .replace(/SPFLI/g, table)
+      .replace('AC_STATE">NONE<', 'AC_STATE">DEFINED<');
+  const supplierLeaf: AcmNode = {
+    path: 'PATHVIEW',
+    aspect: 'PFCG_AUTH',
+    op: '?=',
+    cond: "( _SUPPLIER.AUTHORIZATIONGROUP ) ?= ASPECT PFCG_AUTH( F_BKPF_BEK, BRGRU, ACTVT = '03' )",
+  };
+  const companyLeaf: AcmNode = {
+    path: 'FIELDVIEW',
+    aspect: 'PFCG_AUTH',
+    op: '=',
+    cond: "( COMPANYCODE ) = ASPECT PFCG_AUTH( F_BKPF_BUK, BUKRS, ACTVT = '03' )",
+  };
+  const lineItem = (entity: string, sourceTarget?: string) => {
+    const tables = acmTables(entity, [{ logic: 'AND', arity: 2 }, companyLeaf, supplierLeaf]);
+    tables.DD08B = [dd08b(entity, '_CUSTOMER', 'I_CUSTOMER'), dd08b(entity, '_SUPPLIER', 'I_SUPPLIER')];
+    // The inheritance source may name another target; only the entry entity's association counts.
+    if (sourceTarget) tables.DD08B.push(dd08b('I_GLACCOUNTLINEITEM', '_SUPPLIER', sourceTarget));
+    return tables;
+  };
+  const pathClient = (
+    entity: string,
+    blocked: string[],
+    tables: AcmTables,
+    supplier = entityGraph('I_SUPPLIER', 'LFA1'),
+  ) =>
+    dclClient(entity, entityGraph(entity, 'ACDOCA'), blocked, tables, 200, {
+      I_SUPPLIER: supplier,
+      I_CLEAN: entityGraph('I_CLEAN', 'T001'),
+    });
+
+  it.each([
+    ['I_JOURNALENTRYITEM', undefined],
+    ['I_OPERATIONALACCTGDOCITEM', 'I_CLEAN'],
+  ] as const)('refuses %s when its _Supplier path reads a blocked table', async (entity, sourceTarget) => {
+    const c = pathClient(entity, ['LFA1'], lineItem(entity, sourceTarget));
+    await expect(c.runQuery(`SELECT * FROM ${entity}`, 1)).rejects.toMatchObject({
+      code: 'DATA_SOURCE_BLOCKED',
+      matchedSource: 'LFA1',
+      sourcePath: [entity, '_SUPPLIER', 'I_SUPPLIER', 'LFA1'],
     });
     expect(appPosts()).toHaveLength(0);
+    const dd08bReads = acmPosts().filter(([, opts]) => String(opts.body).includes('FROM DD08B'));
+    expect(dd08bReads.map(([, opts]) => opts.body)).toEqual([
+      `SELECT STRUCOBJN, ASSOCIATIONNAME, STRUCOBJN_T, TYPEKIND_T FROM DD08B WHERE STRUCOBJN = '${entity}' AND ASSOCIATIONNAME IN ('_SUPPLIER') AND AS4LOCAL = 'A'`,
+    ]);
+  });
+
+  it.each(['I_JOURNALENTRYITEM', 'I_OPERATIONALACCTGDOCITEM'])(
+    'allows %s when no source behind its paths is blocked, ignoring the target access control',
+    async (entity) => {
+      const c = pathClient(entity, ['USR02'], lineItem(entity, 'I_CLEAN'));
+      await expect(c.runQuery(`SELECT * FROM ${entity}`, 1)).resolves.toBeDefined();
+      expect(appPosts()).toHaveLength(1);
+      // I_SUPPLIER carries its own access control; as a path target only its SQL lineage is read.
+      expect(acmPosts().filter(([, opts]) => String(opts.body).includes("'I_SUPPLIER'"))).toHaveLength(0);
+    },
+  );
+
+  it('refuses the entry when a path target has no provable lineage', async () => {
+    const tables = lineItem('I_JOURNALENTRYITEM');
+    tables.DD08B![1] = dd08b('I_JOURNALENTRYITEM', '_SUPPLIER', 'I_UNKNOWN');
+    const c = pathClient('I_JOURNALENTRYITEM', ['USR02'], tables);
+    await expect(c.runQuery('SELECT * FROM I_JOURNALENTRYITEM', 1)).rejects.toMatchObject({
+      code: 'DATA_LINEAGE_UNRESOLVED',
+      reason: expect.stringContaining('association path _SUPPLIER reads I_UNKNOWN, whose lineage is unresolved'),
+    });
+    expect(appPosts()).toHaveLength(0);
+  });
+
+  // Recorded 816 shape: the company-code hierarchy mapping of I_JournalEntryItem, whose policy reads
+  // the hierarchy subtree view.
+  const hierarchyLeaf: AcmNode = {
+    path: 'FIELDVIEW',
+    aspect: 'PFCG_AUTH',
+    op: '=',
+    cond: "( { COMPANYCODE } ) = ASPECT PFCG_AUTH( F_CC_HIER, PFCG_MAPPING = I_COMPANYCODEHIERAUTH, ACTVT = '03' )",
+  };
+  const mappedClient = (blocked: string[], source = 'I_COMPANYCODEHIERSUBTREE') => {
+    const tables = acmTables('I_JOURNALENTRYITEM', [{ logic: 'AND', arity: 2 }, companyLeaf, hierarchyLeaf]);
+    addPfcgMapping(tables, 'I_COMPANYCODEHIERAUTH', 'F_CC_HIER', source);
+    return dclClient('I_JOURNALENTRYITEM', entityGraph('I_JOURNALENTRYITEM', 'ACDOCA'), blocked, tables, 200, {
+      I_COMPANYCODEHIERSUBTREE: entityGraph('I_COMPANYCODEHIERSUBTREE', 'HRRP_NODE_N'),
+    });
+  };
+
+  it('refuses the entry when the data source of a PFCG mapping reads a blocked table', async () => {
+    const c = mappedClient(['HRRP_NODE_N']);
+    await expect(c.runQuery('SELECT * FROM I_JOURNALENTRYITEM', 1)).rejects.toMatchObject({
+      code: 'DATA_SOURCE_BLOCKED',
+      matchedSource: 'HRRP_NODE_N',
+      sourcePath: ['I_JOURNALENTRYITEM', 'I_COMPANYCODEHIERAUTH', 'I_COMPANYCODEHIERSUBTREE', 'HRRP_NODE_N'],
+    });
+    expect(appPosts()).toHaveLength(0);
+  });
+
+  it('allows the entry when no source behind its PFCG mapping is blocked', async () => {
+    const c = mappedClient(['USR02']);
+    await expect(c.runQuery('SELECT * FROM I_JOURNALENTRYITEM', 1)).resolves.toBeDefined();
+    expect(appPosts()).toHaveLength(1);
+    const reads = acmPosts().map(([, opts]) => String(opts.body).match(/FROM (\S+)/)?.[1]);
+    expect(reads.slice(-2)).toEqual(['ACMPFCGMAPPING', 'ACMAGGREGATE']);
+  });
+
+  it('refuses the entry when the data source of a PFCG mapping has no provable lineage', async () => {
+    const c = mappedClient(['USR02'], 'I_UNKNOWN');
+    await expect(c.runQuery('SELECT * FROM I_JOURNALENTRYITEM', 1)).rejects.toMatchObject({
+      code: 'DATA_LINEAGE_UNRESOLVED',
+      reason: expect.stringContaining(
+        'PFCG mapping I_COMPANYCODEHIERAUTH reads I_UNKNOWN, whose lineage is unresolved',
+      ),
+    });
+    expect(appPosts()).toHaveLength(0);
+  });
+
+  it.each(['ACMPFCGMAPPING', 'ACMAGGREGATE'])(
+    'refuses a PFCG mapping without reads when %s is blocked',
+    async (table) => {
+      const c = mappedClient([table]);
+      await expect(c.runQuery('SELECT * FROM I_JOURNALENTRYITEM', 1)).rejects.toMatchObject({
+        code: 'DATA_LINEAGE_UNRESOLVED',
+        reason: expect.stringContaining('a table the access-control proof reads is on the blocklist'),
+      });
+      expect(acmPosts()).toHaveLength(0);
+    },
+  );
+
+  // Recorded 816 shape: the data-controller block of I_BusinessPartner names a customizing view.
+  const configurationLeaf = (entity: string): AcmNode => ({
+    path: 'FIELDVIEW',
+    op: '=',
+    cond: `CUSTOM_CONFIGURATION_VALUES( ENTITY => ${entity}, FIELD => CONFIG_VALUE, QUANTIFIER => EXISTS ) = 'X'`,
+  });
+  const BP = 'I_BUSINESSPARTNER';
+  const CONFIG = 'I_BPDATACONTROLLERCONFIG';
+  /** `configTree`: the access control of the configuration entity itself; SAP's own has none. */
+  const configuredClient = (blocked: string[], entity = CONFIG, configTree?: AcmNode[]) => {
+    const tables = acmTables(BP, [{ logic: 'OR', arity: 2 }, companyLeaf, configurationLeaf(entity)]);
+    if (configTree) {
+      for (const [table, rows] of Object.entries(acmTables(CONFIG, configTree, 1)))
+        (tables[table] ??= []).push(...rows);
+    }
+    const graph = entityGraph(CONFIG, 'BUT_DC_CONFIG');
+    return dclClient(BP, entityGraph(BP, 'BUT000'), blocked, tables, 200, {
+      [CONFIG]: configTree ? graph : graph.replace('AC_STATE">DEFINED<', 'AC_STATE">NONE<'),
+    });
+  };
+  const queryBp = (c: ReturnType<typeof client>) => c.runQuery(`SELECT * FROM ${BP}`, 1);
+
+  it('allows the entry when no source behind its configuration entity is blocked', async () => {
+    await expect(queryBp(configuredClient(['USR02']))).resolves.toBeDefined();
+    expect(appPosts()).toHaveLength(1);
+    expect(acmPosts()).toHaveLength(9);
+  });
+
+  it('refuses the entry when its configuration entity reads a blocked table', async () => {
+    await expect(queryBp(configuredClient(['BUT_DC_CONFIG']))).rejects.toMatchObject({
+      code: 'DATA_SOURCE_BLOCKED',
+      matchedSource: 'BUT_DC_CONFIG',
+      sourcePath: [BP, 'CUSTOM_CONFIGURATION_VALUES', CONFIG, 'BUT_DC_CONFIG'],
+    });
+    expect(appPosts()).toHaveLength(0);
+  });
+
+  it('refuses the entry when its configuration entity has no provable lineage', async () => {
+    await expect(queryBp(configuredClient(['USR02'], 'I_UNKNOWN'))).rejects.toMatchObject({
+      code: 'DATA_LINEAGE_UNRESOLVED',
+      reason: expect.stringContaining(
+        'DCL function CUSTOM_CONFIGURATION_VALUES reads I_UNKNOWN, whose lineage is unresolved',
+      ),
+    });
+    expect(appPosts()).toHaveLength(0);
+  });
+
+  it('proves the access control of a configuration entity like that of an entry', async () => {
+    await expect(queryBp(configuredClient(['USR02'], CONFIG, [companyLeaf]))).resolves.toBeDefined();
+    const aspect: AcmNode = { path: 'FIELDVIEW', aspect: 'GENERIC', op: '=', cond: '( USERID ) = ASPECT SOME_ASPECT' };
+    await expect(queryBp(configuredClient(['USR02'], CONFIG, [aspect]))).rejects.toMatchObject({
+      code: 'DATA_LINEAGE_UNRESOLVED',
+      reason: expect.stringContaining('uses a user-defined aspect'),
+    });
+    expect(appPosts()).toHaveLength(1);
+  });
+
+  it.each([
+    ['itself', CONFIG],
+    ['the entry', BP],
+  ])('refuses a configuration entity whose access control leads back to %s', async (_, target) => {
+    await expect(queryBp(configuredClient(['USR02'], CONFIG, [configurationLeaf(target)]))).rejects.toMatchObject({
+      code: 'DATA_LINEAGE_UNRESOLVED',
+      reason: expect.stringContaining(`the access-control lineage leads back to ${target}`),
+    });
+    expect(appPosts()).toHaveLength(0);
+  });
+
+  it('refuses an association missing from the catalog of the entry entity', async () => {
+    const tables = lineItem('I_OPERATIONALACCTGDOCITEM', 'I_CLEAN');
+    tables.DD08B = tables.DD08B!.filter((row) => row.STRUCOBJN !== 'I_OPERATIONALACCTGDOCITEM');
+    const c = pathClient('I_OPERATIONALACCTGDOCITEM', ['USR02'], tables);
+    await expect(c.runQuery('SELECT * FROM I_OPERATIONALACCTGDOCITEM', 1)).rejects.toMatchObject({
+      code: 'DATA_LINEAGE_UNRESOLVED',
+      reason: expect.stringContaining('association _SUPPLIER of I_OPERATIONALACCTGDOCITEM is not in the catalog'),
+    });
+    expect(appPosts()).toHaveLength(0);
+  });
+
+  it('proves a path target once per request and again in the next request', async () => {
+    const tables = acmTables('I_JOURNALENTRYITEM', [{ logic: 'OR', arity: 2 }, supplierLeaf, { ...supplierLeaf }]);
+    tables.DD08B = [dd08b('I_JOURNALENTRYITEM', '_SUPPLIER', 'I_SUPPLIER')];
+    const c = pathClient('I_JOURNALENTRYITEM', ['USR02'], tables);
+    const supplierGraphs = () =>
+      mockFetch.mock.calls.filter(([url]) => String(url).includes('/graphdata?ddlsourceName=I_SUPPLIER'));
+    await c.runQuery('SELECT * FROM I_JOURNALENTRYITEM', 1);
+    expect(supplierGraphs()).toHaveLength(1);
+    await c.runQuery('SELECT * FROM I_JOURNALENTRYITEM', 1);
+    expect(supplierGraphs()).toHaveLength(2);
   });
 
   // pfcg_auth only checks the caller's own authorizations; blocking the user master does not block it.
@@ -699,6 +927,22 @@ describe('entry-level CDS access control through the real client', () => {
     const c = dclClient(root, own(root, xml, nested), [table], acmTables(root));
     await expect(c.runQuery(`SELECT * FROM ${root}`, 1)).resolves.toBeDefined();
     expect(appPosts()).toHaveLength(1);
+  });
+
+  it('judges a pfcg_auth path leaf only by its path target while an authorization table is blocked', async () => {
+    const tables = acmTables('I_JOURNALENTRYITEM', [supplierLeaf]);
+    tables.DD08B = [dd08b('I_JOURNALENTRYITEM', '_SUPPLIER', 'I_SUPPLIER')];
+    await expect(
+      pathClient('I_JOURNALENTRYITEM', ['USR12'], tables).runQuery('SELECT * FROM I_JOURNALENTRYITEM', 1),
+    ).resolves.toBeDefined();
+    expect(appPosts()).toHaveLength(1);
+    await expect(
+      pathClient('I_JOURNALENTRYITEM', ['USR12', 'LFA1'], tables).runQuery('SELECT * FROM I_JOURNALENTRYITEM', 1),
+    ).rejects.toMatchObject({
+      code: 'DATA_SOURCE_BLOCKED',
+      matchedSource: 'LFA1',
+      sourcePath: ['I_JOURNALENTRYITEM', '_SUPPLIER', 'I_SUPPLIER', 'LFA1'],
+    });
   });
 
   it('falls back to the refusal when SAP has no ACM runtime tables', async () => {
@@ -722,12 +966,13 @@ describe('entry-level CDS access control through the real client', () => {
     'ACMDCLMETADATAIE',
     'ACMDCLMETADATAIN',
     'ACMROLE',
+    'DD08B',
   ])('falls back without reading ACM when %s is blocked', async (blocked) => {
     const [root, xml, nested] = shapes[0];
     const c = dclClient(root, own(root, xml, nested), [blocked], acmTables(root));
     await expect(c.runQuery(`SELECT * FROM ${root}`, 1)).rejects.toMatchObject({
       code: 'DATA_LINEAGE_UNRESOLVED',
-      reason: expect.stringContaining('runtime table is on the blocklist'),
+      reason: expect.stringContaining('access-control proof reads is on the blocklist'),
     });
     expect(acmPosts()).toHaveLength(0);
   });

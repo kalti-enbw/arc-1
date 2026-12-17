@@ -3,7 +3,11 @@
 import { randomBytes } from 'node:crypto';
 import { XMLParser } from 'fast-xml-parser';
 import { logger } from '../server/logger.js';
-import { AccessControlRuntimeError, proveAccessControlRuntime } from './access-control-runtime.js';
+import {
+  type AccessControlPathTarget,
+  AccessControlRuntimeError,
+  proveAccessControlRuntime,
+} from './access-control-runtime.js';
 import type { SourceReadResult } from './client.js';
 import {
   asciiTrim,
@@ -356,8 +360,10 @@ export class DataSourceBlocklistGuard {
   private metadataRequests = 0;
   private graphNodes = 0;
   private readonly inspectedDdlSources = new Map<string, string>();
-  /** Entry entities whose access control was proven in this request; never shared across requests. */
-  private readonly provenAccessControls = new Set<string>();
+  /** Access-control proofs of this request by entity, `open` while one runs; never shared across requests. */
+  private readonly accessControlProofs = new Map<string, 'open' | 'proven'>();
+  /** Access-control path targets whose lineage passed in this request; never shared across requests. */
+  private readonly provenPathTargets = new Set<string>();
 
   constructor(
     private readonly blockedSources: string[],
@@ -517,14 +523,19 @@ export class DataSourceBlocklistGuard {
 
   /** The evaluation itself, without audit framing, so exactly one event is emitted per request. */
   private async evaluate(directSources: string[]): Promise<void> {
-    await enforceBlockedDataSources(directSources, this.blockedSources, {
+    await enforceBlockedDataSources(directSources, this.blockedSources, this.resolver(true));
+  }
+
+  /** Entry graphs and configuration entities prove their root's access control; path targets only prove SQL lineage. */
+  private resolver(entry: boolean): DataSourcePolicyResolver {
+    return {
       resolveDirectSource: (name) => this.resolveDirectSource(name),
       readTableReplacement: (name) => {
         this.metadataRequests += 1;
         return this.backend.readTableReplacement(name);
       },
-      readCdsDependencyGraph: (ddlSource) => this.readCdsDependencyGraph(ddlSource),
-    });
+      readCdsDependencyGraph: (ddlSource) => this.readCdsDependencyGraph(ddlSource, entry),
+    };
   }
 
   private async resolveDirectSource(name: string): Promise<ResolvedDirectDataSource> {
@@ -642,12 +653,13 @@ export class DataSourceBlocklistGuard {
     return graph;
   }
 
-  private async inspectActiveDdlSources(graph: CdsDependencyNode): Promise<void> {
+  private async inspectActiveDdlSources(graph: CdsDependencyNode, entry: boolean): Promise<void> {
     // SAP applies only the access control of the entry entity read by ABAP SQL; a nested view's
     // access control is not evaluated (ABENCDS_ACCESS_CONTROL). Inherited conditions are copied into
     // the entry entity's own role. Its predicates can read association targets and aspect sources
     // absent from SAP's SQL graph, so an access-controlled root passes only with a proven condition.
-    if (graph.accessControlled) await this.proveEntryAccessControl(graph);
+    // An association target read by that condition is not an entry: its own access control is inactive.
+    if (entry && graph.accessControlled) await this.proveEntryAccessControl(graph);
     // The evaluator below already refuses an inactive database node before any data POST. Preserve
     // that more precise reason instead of reporting a conversion marker in an unusable view.
     const hasInactiveNode = (node: CdsDependencyNode): boolean =>
@@ -739,32 +751,81 @@ export class DataSourceBlocklistGuard {
   }
 
   /**
+   * Prove the lineage of an entity that no graph names: a blocked hit keeps its path, anything else
+   * refuses. With `asEntry`, the entity's own access control must be proven too, because it is not known
+   * whether SAP evaluates it there.
+   */
+  private async proveSideSource(
+    entry: string,
+    prefix: string[],
+    entity: string,
+    description: string,
+    refuse: (detail: string) => Error,
+    asEntry = false,
+  ): Promise<void> {
+    if (!asEntry && this.provenPathTargets.has(entity)) return;
+    try {
+      await enforceBlockedDataSources([entity], this.blockedSources, this.resolver(asEntry));
+    } catch (error) {
+      // A blocked source behind the entity blocks the entry whatever the proof compares.
+      if (error instanceof DataSourcePolicyError && error.code === 'DATA_SOURCE_BLOCKED') {
+        throw new DataSourcePolicyError(error.code, entry, [...prefix, ...error.sourcePath], error.reason, {
+          matchedSource: error.matchedSource,
+        });
+      }
+      const reason = error instanceof DataSourcePolicyError ? error.reason : safeLineageFailureReason(error);
+      throw refuse(`${description}, whose lineage is unresolved: ${reason}`);
+    }
+    this.provenPathTargets.add(entity);
+  }
+
+  /**
    * Admit an access-controlled entry entity only when its merged runtime condition reads nothing but
-   * its own elements, the session and the caller's authorizations. Any other outcome, including a
-   * blocked, missing or unreadable runtime table, keeps the access-control refusal.
+   * its own elements, the session, the caller's authorizations, and association targets, PFCG
+   * mapping data sources and configuration entities whose SQL lineage passes like any direct source.
+   * Any other outcome, including a blocked, missing or unreadable runtime table, keeps
+   * the access-control refusal.
    */
   private async proveEntryAccessControl(graph: CdsDependencyNode): Promise<void> {
     const entity = graph.entityName;
     const refuse = (detail: string) =>
       new DataSourceLineageError(`CDS access-control predicate lineage of the entry entity is not proven: ${detail}`);
     if (!entity) throw refuse('the graph root has no entity name');
-    if (this.provenAccessControls.has(entity)) return;
+    const proof = this.accessControlProofs.get(entity);
+    if (proof === 'proven') return;
+    // Only a configuration entity is proven as an entry of its own, so only it can lead back here.
+    if (proof === 'open') throw refuse(`the access-control lineage leads back to ${entity}`);
+    this.accessControlProofs.set(entity, 'open');
     const blocked = new Set(this.blockedSources.map((name) => canonicalDataSourceName(name)));
     if (INTERNAL_DATA_OPERATIONS.access_control_lineage.sources.some((source) => blocked.has(source))) {
-      throw refuse('an access-control runtime table is on the blocklist');
+      throw refuse('a table the access-control proof reads is on the blocklist');
     }
+    let targets: AccessControlPathTarget[];
     try {
-      await proveAccessControlRuntime(entity, (sql, maxRows) => {
+      targets = await proveAccessControlRuntime(entity, (sql, maxRows) => {
         this.metadataRequests += 1;
         return this.backend.readAccessControlRows(sql, maxRows);
       });
     } catch (error) {
       throw refuse(error instanceof AccessControlRuntimeError ? error.message : safeLineageFailureReason(error));
     }
-    this.provenAccessControls.add(entity);
+    for (const target of targets) {
+      const label = { mapping: 'PFCG mapping', configuration: 'DCL function', path: 'association path' }[
+        target.origin ?? 'path'
+      ];
+      await this.proveSideSource(
+        graph.name,
+        [graph.name, target.path],
+        target.entity,
+        `${label} ${target.path} reads ${target.entity}`,
+        refuse,
+        target.origin === 'configuration',
+      );
+    }
+    this.accessControlProofs.set(entity, 'proven');
   }
 
-  private async readCdsDependencyGraph(ddlSource: string): Promise<CdsDependencyNode> {
+  private async readCdsDependencyGraph(ddlSource: string, entry: boolean): Promise<CdsDependencyNode> {
     const collection = CDS_DEPENDENCY_GRAPH_PATH;
     const requestGraph = async (accept: string): Promise<CdsDependencyNode> => {
       const params = new URLSearchParams({ ddlsourceName: ddlSource });
@@ -788,7 +849,7 @@ export class DataSourceBlocklistGuard {
         graph = await this.proveTableEntity(ddlSource);
         this.graphNodes += 1;
       }
-      await this.inspectActiveDdlSources(graph);
+      await this.inspectActiveDdlSources(graph, entry);
       return graph;
     };
 

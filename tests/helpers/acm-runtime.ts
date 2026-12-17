@@ -47,12 +47,16 @@ export const ALLOWED_TREE: AcmNode[] = [
   { path: 'NOVIEW', op: 'VOID', cond: 'VOID' },
 ];
 
-/** ACM runtime tables for `entity` with one current role and the given merged tree. */
-export function acmTables(entity: string, tree: AcmNode[] = ALLOWED_TREE): AcmTables {
+/**
+ * ACM runtime tables for `entity` with one current role and the given merged tree. Tables of several
+ * entities can be merged when each has its own `series` of runtime ids.
+ */
+export function acmTables(entity: string, tree: AcmNode[] = ALLOWED_TREE, series = 0): AcmTables {
+  const header = id('AC23', series * 1_000 + 1);
   const tables: AcmTables = {
     ACMRTHEADER: [
       {
-        ID: ACM_HEADER_ID,
+        ID: header,
         ACM_RESOURCE: entity,
         ACM_OPERATION: 'SELECT',
         MASKING_ELEMENT: '',
@@ -69,25 +73,28 @@ export function acmTables(entity: string, tree: AcmNode[] = ALLOWED_TREE): AcmTa
     ACMDCLMETADATAIE: [],
     ACMDCLMETADATAIN: [],
     ACMROLE: [{ NAME: entity, SWITCHABLE: '', CREATED_AT: ACM_ROLE_CREATED_AT }],
+    ACMPFCGMAPPING: [],
+    ACMAGGREGATE: [],
   };
   tree.forEach((node, index) => {
     const leaf = 'path' in node ? node : undefined;
+    const number = series * 1_000 + index + 1;
     tables.ACMRTCOND!.push({
-      RTHEADER_ID: ACM_HEADER_ID,
+      RTHEADER_ID: header,
       SEQUENCEPOS: `${index + 1} `,
       LOGIC_OPER: leaf ? '' : (node as { logic: string }).logic,
       ARITY: `${leaf ? 0 : (node as { arity: number }).arity} `,
       CONDITION_TYPE: leaf?.conditionType ?? '',
       QUANTIFIER: leaf?.quantifier ?? '',
-      DTCONDITION_ID: id('AC03', index + 1),
+      DTCONDITION_ID: id('AC03', number),
       COMP_OPER: leaf?.op.slice(0, 10) ?? '',
       ASPECT_TYPE: leaf?.aspect ?? '',
       ACCONDRTINH_ID: INITIAL,
     });
-    tables.ACMDTCONDITION!.push({ ID: id('AC03', index + 1), ACCONDITION: leaf ? id('AC06', index + 1) : INITIAL });
+    tables.ACMDTCONDITION!.push({ ID: id('AC03', number), ACCONDITION: leaf ? id('AC06', number) : INITIAL });
     if (!leaf) return;
     tables.ACMACCONDITION!.push({
-      ID: id('AC06', index + 1),
+      ID: id('AC06', number),
       ENTITY_ID: entity,
       PATH_TYPE: leaf.path,
       CONDITION_TYPE: leaf.conditionType ?? '',
@@ -95,20 +102,39 @@ export function acmTables(entity: string, tree: AcmNode[] = ALLOWED_TREE): AcmTa
       COMP_OPER: leaf.op.slice(0, 10),
       QUANTIFIER_CANON: leaf.quantifier ?? '',
       COND_CANON: leaf.cond,
+      COND_CANON_EXTUSE: '',
     });
   });
   return tables;
 }
 
-/** Answer one fixed `SELECT cols FROM table WHERE field = | IN (...)` statement. */
+/**
+ * One active association catalog (DD08B) row as TABLE_QUERY returns it on 816: `source.name` leads
+ * to `target` of kind B (CDS entity), W (view entity), R (projection) or T (table).
+ */
+export const dd08b = (source: string, name: string, target: string, kind = 'B'): AcmRow => ({
+  STRUCOBJN: source,
+  NODENAME: '.NODE1',
+  ASSOCIATIONNAME: name,
+  AS4LOCAL: 'A',
+  STRUCOBJN_T: target,
+  TYPEKIND_T: kind,
+});
+
+/** Answer one fixed `SELECT cols FROM table WHERE field = | IN (...) [AND ...]` statement. */
 export function acmQuery(tables: AcmTables, sql: string): { columns: string[]; rows: AcmRow[] } {
-  const match = sql.replace(/\r?\n/g, ' ').match(/^SELECT (.+?) FROM (\S+) WHERE (\S+) (?:=|IN) (.+)$/);
+  const match = sql.replace(/\r?\n/g, ' ').match(/^SELECT (.+?) FROM (\S+) WHERE (.+)$/);
   if (!match) throw new Error(`unexpected ACM statement: ${sql}`);
-  const [, list, table, field, operand] = match as unknown as [string, string, string, string, string];
+  const [, list, table, where] = match as unknown as [string, string, string, string];
+  const filters = where.split(/ AND (?=[A-Z_0-9]+ (?:=|IN) )/).map((clause) => {
+    const filter = clause.match(/^(\S+) (?:=|IN) (.+)$/);
+    if (!filter) throw new Error(`unexpected ACM filter: ${clause}`);
+    const values = [...filter[2]!.matchAll(/'((?:[^']|'')*)'/g)].map((value) => value[1]!.replaceAll("''", "'"));
+    return { field: filter[1]!, values };
+  });
   const columns = list.split(', ');
-  const values = [...operand.matchAll(/'((?:[^']|'')*)'/g)].map((value) => value[1]!.replaceAll("''", "'"));
   const rows = (tables[table] ?? [])
-    .filter((row) => values.includes((row[field] ?? '').trim()))
+    .filter((row) => filters.every(({ field, values }) => values.includes((row[field] ?? '').trim())))
     .map((row) => Object.fromEntries(columns.map((column) => [column, row[column] ?? ''])));
   return { columns, rows };
 }
@@ -128,4 +154,30 @@ export function acmPreviewXml(result: { columns: string[]; rows: AcmRow[] }): st
     )
     .join('');
   return `<?xml version="1.0" encoding="utf-8"?><dataPreview:tableData xmlns:dataPreview="http://www.sap.com/adt/dataPreview"><dataPreview:totalRows>${result.rows.length}</dataPreview:totalRows>${columns}</dataPreview:tableData>`;
+}
+
+/** Mapping policies as SAP stores them on 816: one aggregate per policy, created before the header. */
+export const ACM_POLICY_CREATED_AT = '20230324070159.4999740 ';
+export function addPfcgMapping(
+  tables: AcmTables,
+  name: string,
+  object: string,
+  source: string,
+  overrides: AcmRow = {},
+  createdAt = ACM_POLICY_CREATED_AT,
+): void {
+  const index = (tables.ACMPFCGMAPPING ??= []).length + 1;
+  const parent = id('AC0A', index);
+  tables.ACMPFCGMAPPING.push({
+    ID: id('AC09', index),
+    PARENT_ID: parent,
+    PARENT_TYPE: 'AGGREGATE',
+    NAME: name,
+    AUTH_OBJECT: object,
+    SACF_SCENARIO: '',
+    MAPPING_VIEW_ENTITYNAME: '',
+    DATASOURCE_NAME: source,
+    ...overrides,
+  });
+  (tables.ACMAGGREGATE ??= []).push({ ID: parent, CREATED_AT: createdAt });
 }
