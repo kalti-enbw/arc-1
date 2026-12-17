@@ -338,7 +338,7 @@ describe('CDS views with classic extend views', () => {
       [
         'two active SQL views',
         (rows: AcmTables) => rows.DDLDEPENDENCY!.push({ ...rows.DDLDEPENDENCY![0]!, OBJECTNAME: 'IOTHER' }),
-        /row limit 1/,
+        /has 2 active SQL views instead of one/,
       ],
       ['no generated-view source', (rows: AcmTables) => (rows.DD26S = []), /has no sources/],
       [
@@ -689,6 +689,154 @@ describe('concurrent reads of active DDLS sources', () => {
   });
 });
 
+describe('concurrent catalog reads', () => {
+  /** A root over `count` extended views, each over a table of its own. */
+  function extended(count: number) {
+    const names = Array.from({ length: count }, (_, i) => `I_NODE${i}`);
+    const node = (name: string, relation: string, children: string) =>
+      `<abapsource:elementInfo adtcore:uri="/sap/bc/adt/ddic/ddl/sources/${name.toLowerCase()}" adtcore:type="DDLS/DF" adtcore:name="${name}"><abapsource:properties><abapsource:entry abapsource:key="TYPE">CDS_VIEW</abapsource:entry><abapsource:entry abapsource:key="RELATION">${relation}</abapsource:entry><abapsource:entry abapsource:key="ENTITY_NAME">${name}</abapsource:entry><abapsource:entry abapsource:key="NODE_NAME">${name.replace('_', '')}</abapsource:entry><abapsource:entry abapsource:key="DB_EXISTS">X</abapsource:entry><abapsource:entry abapsource:key="AC_STATE">NONE</abapsource:entry></abapsource:properties>${children}</abapsource:elementInfo>`;
+    const table = (i: number) => CEPC.replaceAll('CEPC', `ZTAB${i}`).replaceAll('cepc', `ztab${i}`);
+    const graph = node('I_ROOT', '', names.map((name, i) => node(name, 'FROM', table(i))).join('')).replace(
+      '<abapsource:elementInfo',
+      '<abapsource:elementInfo xmlns:abapsource="http://www.sap.com/adt/abapsource" xmlns:adtcore="http://www.sap.com/adt/core"',
+    );
+    const sources = { I_ROOT: 'define view I_ROOT as select from I_NODE0 { key prctr }' };
+    const world: World = {
+      base: 'I_ROOT',
+      graph,
+      sqlView: 'IROOT',
+      sources: Object.assign(
+        sources,
+        Object.fromEntries(names.map((name, i) => [name, `define view ${name} as select from ztab${i} { key prctr }`])),
+      ),
+      extensions: names.map((name, i) => ({
+        name: `ZEXT_${i}`,
+        append: `ZAPP${i}`,
+        text: `extend view ${name} with ZEXT_${i} { ztab${i}.zz as ZZ }`,
+      })),
+      generated: [],
+    };
+    const rows: AcmTables = { DDLDEPENDENCY: [], DDDDLSRC: [], DD27S: [], DD26S: [] };
+    names.forEach((name, i) => {
+      const sqlView = name.replace('_', '');
+      // A classic view owns its CDS entity next to its SQL view.
+      for (const [OBJECTTYPE, OBJECTNAME] of [
+        ['STOB', name],
+        ['VIEW', sqlView],
+      ] as const) {
+        rows.DDLDEPENDENCY!.push({ DDLNAME: name, OBJECTTYPE, STATE: 'A', OBJECTNAME });
+      }
+      rows.DDDDLSRC!.push({ DDLNAME: `ZEXT_${i}`, SOURCE_TYPE: 'E', PARENTNAME: name, AS4LOCAL: 'A' });
+      rows.DD27S!.push({ VIEWNAME: sqlView, VIEWFIELD: '.APPEND', TABNAME: `ZAPP${i}`, AS4LOCAL: 'A' });
+      rows.DD26S!.push({ VIEWNAME: sqlView, TABNAME: `ZTAB${i}`, AS4LOCAL: 'A' });
+    });
+    const b = backend(world, rows);
+    const metadata = b.readActiveDdlMetadata.getMockImplementation()!;
+    b.readActiveDdlMetadata.mockImplementation(async (name: string) => {
+      const xml = await metadata(name);
+      const link = `<atom:link rel="${EXTENDED_VIEW}" href="source/main#name=${name}"/>`;
+      return name === 'I_ROOT'
+        ? xml.replace(/<atom:link[^>]*>/, '')
+        : xml.replace('</ddl:ddlSource>', `${link}</ddl:ddlSource>`);
+    });
+    return { world, b };
+  }
+
+  const pause = (ms = 1) => new Promise((resolve) => setTimeout(resolve, ms));
+
+  /** Let each call take one macrotask; returns the highest number in flight and the number still running. */
+  function slow<A extends unknown[], T>(read: {
+    getMockImplementation(): ((...args: A) => Promise<T>) | undefined;
+    mockImplementation(implementation: (...args: A) => Promise<T>): unknown;
+  }) {
+    const flight = { now: 0, peak: 0 };
+    const answer = read.getMockImplementation()!;
+    read.mockImplementation(async (...args: A) => {
+      flight.peak = Math.max(flight.peak, ++flight.now);
+      await pause();
+      flight.now--;
+      return answer(...args);
+    });
+    return flight;
+  }
+
+  const tableOf = (sql: string) => sql.match(/FROM (\S+)/)?.[1];
+
+  it('reads the extension catalog of several views at most five at a time and each row set once', async () => {
+    const { world, b } = extended(6);
+    const flight = slow(b.readAccessControlRows);
+    await expect(enforce(world, ['USR02'], b)).resolves.toBeUndefined();
+    expect(flight.peak).toBe(5);
+    const statements = b.readAccessControlRows.mock.calls.map(([sql]) => sql);
+    expect(new Set(statements).size).toBe(statements.length);
+    for (const table of ['DDDDLSRC', 'DDLDEPENDENCY', 'DD27S', 'DD26S']) {
+      expect(statements.filter((sql) => tableOf(sql) === table)).toHaveLength(6);
+    }
+  });
+
+  it('reads the table replacements of one graph at most five at a time and each table once', async () => {
+    const { world, b } = extended(12);
+    const flight = slow(b.readTableReplacement);
+    await expect(enforce(world, ['USR02'], b)).resolves.toBeUndefined();
+    expect(flight.peak).toBe(5);
+    expect(b.readTableReplacement).toHaveBeenCalledTimes(12);
+  });
+
+  it('refuses for the first table in graph order, not for the read that fails first', async () => {
+    const { world, b } = extended(3);
+    b.readTableReplacement.mockImplementation((async (name: string) => {
+      if (name === 'ZTAB2') throw new Error('late table fails at once');
+      await pause(5);
+      return name === 'ZTAB0' ? { container: 'USR02' } : undefined;
+    }) as () => Promise<undefined>);
+    await expect(enforce(world, ['USR02'], b)).rejects.toMatchObject({
+      code: 'DATA_SOURCE_BLOCKED',
+      sourcePath: ['I_ROOT', 'I_NODE0', 'ZTAB0', 'USR02'],
+    });
+  });
+
+  it('refuses for the first extended view in graph order, not for the catalog read that fails first', async () => {
+    const { world, b } = extended(3);
+    const answer = b.readAccessControlRows.getMockImplementation()!;
+    b.readAccessControlRows.mockImplementation(async (sql: string) => {
+      if (tableOf(sql) === 'DDDDLSRC' && sql.includes('I_NODE2')) throw new Error('late view fails at once');
+      await pause(5);
+      const result = await answer(sql);
+      return tableOf(sql) === 'DDDDLSRC' && sql.includes('I_NODE0') ? { ...result, rows: [] } : result;
+    });
+    await expect(enforce(world, ['USR02'], b)).rejects.toMatchObject(refusal(/I_NODE0 has no extend view/));
+  });
+
+  it('drops queued catalog reads on a refusal and lets no running read outlive it', async () => {
+    const { world, b } = extended(20);
+    world.sources.I_ROOT = 'define view I_ROOT as select from I_NODE0 { z_hidden( prctr ) as x }';
+    const broken = backend(world);
+    broken.readActiveDdlMetadata.mockImplementation(b.readActiveDdlMetadata.getMockImplementation()!);
+    broken.readAccessControlRows.mockImplementation(b.readAccessControlRows.getMockImplementation()!);
+    const flight = slow(broken.readAccessControlRows);
+    await expect(enforce(world, ['USR02'], broken)).rejects.toMatchObject(refusal(/Z_HIDDEN/));
+    const started = broken.readAccessControlRows.mock.calls.length;
+    expect(flight.now).toBe(0);
+    expect(started).toBeLessThan(40);
+    await pause(10);
+    expect(broken.readAccessControlRows).toHaveBeenCalledTimes(started);
+  });
+
+  it('reads no catalog row ahead when a table the proof reads is on the blocklist', async () => {
+    const extension = extended(3);
+    await expect(enforce(extension.world, ['DD26S'], extension.b)).rejects.toMatchObject(
+      refusal(/a table the extension proof reads is on the blocklist/),
+    );
+    expect(extension.b.readAccessControlRows).not.toHaveBeenCalled();
+    const replacement = extended(3);
+    await expect(enforce(replacement.world, ['DD02L'], replacement.b)).rejects.toMatchObject({
+      code: 'DATA_SOURCE_BLOCKED',
+      matchedSource: 'DD02L',
+    });
+    expect(replacement.b.readTableReplacement).not.toHaveBeenCalled();
+  });
+});
+
 describe('CDS view entities with extensions', () => {
   const ADDRESS: World = {
     base: 'I_ADDRORGNAMEPOSTALADDRESS',
@@ -773,7 +921,7 @@ describe('CDS view entities with extensions', () => {
       [
         'a base with a second dependency',
         (rows: AcmTables) => rows.DDLDEPENDENCY!.push({ ...rows.DDLDEPENDENCY![0]!, OBJECTTYPE: 'VIEW' }),
-        /DDLDEPENDENCY exceeds row limit 1/,
+        /not a view entity with one active CDS entity/,
       ],
       ['no catalog source', (rows: AcmTables) => (rows.DDCDS_FROMCLAUSE = []), /CDS entity of .* has no sources/],
       [

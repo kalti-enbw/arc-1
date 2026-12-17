@@ -1104,7 +1104,8 @@ describe('750 classic UNION graph negotiation', () => {
       code: 'DATA_POLICY_UNAVAILABLE',
       sourcePath: [name, 'SCARR'],
     });
-    expect(posts()).toHaveLength(1);
+    // The catalog rows of the three operands are read ahead; the first one in graph order decides.
+    expect(posts()).toHaveLength(3);
     expect(posts()[0]?.[1].body).toContain("d~TABNAME = 'SCARR' AND d~AS4LOCAL = 'A'");
     expect(appPosts()).toHaveLength(0);
   });
