@@ -27,6 +27,7 @@ import type { DataSourcePolicyError } from './data-source-policy.js';
 export type InternalDataOperationId =
   | 'replacement_lineage'
   | 'access_control_lineage'
+  | 'extension_lineage'
   | 'tadir_lookup_db'
   | 'tran_program_enrichment'
   | 'class_hierarchy'
@@ -72,6 +73,13 @@ export const INTERNAL_DATA_OPERATIONS: Record<InternalDataOperationId, InternalD
     criticality: 'core',
     guidance:
       'The policy reads the merged access-control runtime condition, the association catalog of its paths and its PFCG mapping policies to admit an access-controlled entry entity. Without these reads every such entity stays refused with DATA_LINEAGE_UNRESOLVED.',
+  },
+  extension_lineage: {
+    sources: ['DDDDLSRC', 'DDLDEPENDENCY', 'DD26S', 'DD27S', 'DDCDS_FROMCLAUSE'],
+    consumer: 'Data-source policy lineage of a CDS view with extend views or view entity extensions',
+    criticality: 'core',
+    guidance:
+      'The policy reads the extensions of a base view and the sources of its generated SQL view or CDS entity to admit it. Without these reads every CDS view with active extensions stays refused with DATA_LINEAGE_UNRESOLVED.',
   },
   tadir_lookup_db: {
     sources: ['TADIR'],

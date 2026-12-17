@@ -376,14 +376,17 @@ each and refuse any blocked hit. Keep unknown forms fail-closed.
 - **Priority / effort / status:** P2 / M / Needs research
 - **Category:** Compatibility
 
-**Remaining gap.** The active blocklist refuses a CDS view when active DDLS metadata declares a
-view extension. The SQL dependency graph alone does not prove all extension sources or expressions,
-so allowing the base view from its graph can miss a blocked table. The refusal preserves the policy
-boundary but limits access to extended views.
+**Remaining gap.** The active blocklist admits a CDS view with classic extend views (`SOURCE_TYPE`
+`E`) or a view entity with extensions (`SOURCE_TYPE` `X`) when every source of the generated SQL
+view (`DD26S`) or of the CDS entity (`DDCDS_FROMCLAUSE`) is a graph node or passes the lineage check,
+and each extension text stays inside a strict grammar. It still refuses extension text beyond that
+grammar and systems where the catalog tables cannot be read. Targets of associations that an
+extension only exposes are not checked, because they are reachable only through CDS path
+expressions that the SQL analyzer refuses under the blocklist; allowing path expressions there needs
+these targets proven first.
 
-**Resume with.** Capture extension metadata, active source and dependency graphs for extended
-views on representative 750/758/816 systems. Prove every extension contributor and its nested
-lineage before permitting the base view; keep incomplete extension metadata fail-closed.
+**Resume with.** Prove exposed association targets (`DD08B`) before any change that lets the SQL
+analyzer accept association or column paths.
 
 <a id="compat-16"></a>
 ### COMPAT-16 — API-release directory cleanup

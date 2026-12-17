@@ -41,7 +41,10 @@ const calls = [
   ['TABLE_CONTENTS', (c: InstanceType<typeof AdtClient>) => c.getTableContents('SCARR')],
 ] as const;
 const posts = () => mockFetch.mock.calls.filter(([, opts]) => opts.method === 'POST');
-const appPosts = () => posts().filter(([, opts]) => !/FROM (DD02L AS d|ACM|DD08B)/.test(String(opts.body)));
+const appPosts = () =>
+  posts().filter(
+    ([, opts]) => !/FROM (DD02L AS d|ACM|DD08B|DDLDEPENDENCY|DDDDLSRC|DD26S|DD27S)/.test(String(opts.body)),
+  );
 const acmPosts = () => posts().filter(([, opts]) => /^SELECT .* FROM (ACM|DD08B)/s.test(String(opts.body)));
 function client(blockedDataSources = ['USR02'], maxDataPreviewResponseBytes = 2 * 1024 * 1024) {
   const c = new AdtClient({
@@ -239,6 +242,17 @@ describe('catalog replacement policy through the real client', () => {
     expect(appPosts()).toHaveLength(1);
   });
 
+  it('accepts an enumeration annotation value written as a literal', async () => {
+    catalogBody = replacement;
+    activeDdlBody = [
+      "@AccessControl.personalData.blocking: #('TRANSACTIONAL_DATA')",
+      '@Metadata.allowExtensions: true',
+      'define view DEMO_CDS_SUMDIST as select from SCARR { key CARRID }',
+    ].join('\n');
+    await expect(client(['USR02']).runTableQuery('DEMO_SUMDIST')).resolves.toBeDefined();
+    expect(appPosts()).toHaveLength(1);
+  });
+
   it.each([
     ['whitespace', ' \r\n '],
     ['comment', '// define view DEMO_CDS_SUMDIST as select from SCARR { key CARRID }'],
@@ -251,6 +265,10 @@ describe('catalog replacement policy through the real client', () => {
     [
       'unbalanced annotation',
       '@ObjectModel.usageType: [{] define view DEMO_CDS_SUMDIST as select from SCARR { key CARRID }',
+    ],
+    [
+      'unterminated literal enumeration',
+      "@AccessControl.personalData.blocking: #('A' define view DEMO_CDS_SUMDIST as select from SCARR { key CARRID }",
     ],
   ])('refuses a source response containing %s before the application query', async (_, source) => {
     catalogBody = replacement;
