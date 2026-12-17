@@ -14,6 +14,7 @@
  * Read operations are directly on the client, while CRUD, DevTools, etc.
  * are imported from their respective modules by handlers.
  */
+
 import { getCurrentContext } from '../server/context.js';
 import { type ApiReleaseVisibility, parseApiReleaseState, setApiReleaseState } from './api-release.js';
 import { BSP_OBJECTS_PATH, bspContentPath, resolveBspNameAndPath } from './bsp-path.js';
@@ -29,6 +30,7 @@ import { AdtHttpClient, type AdtHttpConfig, type AdtResponse } from './http.js';
 import type { AdtRequestOptions } from './http-deadline.js';
 import { readFunctionGroupExpanded } from './include-expansion.js';
 import { filterIncludeHits, requiresUnfilteredIncludeSearch } from './include-search.js';
+import { getMessageClass } from './message-class.js';
 import { readObjectPackage } from './object-package.js';
 import { getDirectPackageContents } from './package-browser.js';
 import { requirePackageFilteredSearch } from './package-contents.js';
@@ -38,6 +40,7 @@ import { readRepositoryObjectUri } from './repository-object-uri.js';
 import { clampUrlLimit } from './result-limits.js';
 import { checkOperation, OperationType, type SafetyConfig } from './safety.js';
 import { Semaphore } from './semaphore.js';
+import { readSource } from './source-read.js';
 import { assertFreestyleSqlLength, assertSqlBatchWithinLimit } from './sql-batch-limits.js';
 import { searchTablSubtype } from './tabl-subtype.js';
 import {
@@ -93,7 +96,6 @@ import {
   parseFunctionModuleProperties,
   parseInactiveObjects,
   parseInstalledComponents,
-  parseMessageClass,
   parseRevisionFeed,
   parseSearchResults,
   parseServerDrivenMetadata,
@@ -310,6 +312,7 @@ export class AdtClient {
       pinnedWrite: config.safety?.multiTargetWrite,
       onUnauthorized: config.onUnauthorized,
       requestHeadersProvider: config.requestHeadersProvider,
+      clientCertificate: config.clientCertificate,
       // Prefer the process-wide cap for per-user clients.
       // Stdio/tests with only maxConcurrent get a private cap.
       semaphore: config.adtSemaphore ?? (config.maxConcurrent ? new Semaphore(config.maxConcurrent) : undefined),
@@ -361,7 +364,7 @@ export class AdtClient {
     const headers: Record<string, string> = {};
     if (opts.accept) headers.Accept = opts.accept;
     if (opts.ifNoneMatch) headers['If-None-Match'] = opts.ifNoneMatch;
-    const resp = await this.http.get(url, Object.keys(headers).length > 0 ? headers : undefined, opts);
+    const resp = await readSource(this.http, this.safety, url, opts, headers);
     return {
       source: resp.body,
       etag: resp.headers.etag ?? undefined,
@@ -457,10 +460,7 @@ export class AdtClient {
 
     const fetchInclude = async (include: string): Promise<string | null> => {
       try {
-        const resp = await this.http.get(`/sap/bc/adt/oo/classes/${encodedName}/includes/${include}`, undefined, {
-          suppressNotFoundLog: true,
-        });
-        return resp.body;
+        return (await this.getClassInclude(name, include, { suppressNotFoundLog: true })).source;
       } catch (err) {
         if (isNotFoundError(err)) return null;
         throw err;
@@ -1496,10 +1496,8 @@ WHERE d~TABNAME = '${table}' AND d~AS4LOCAL = 'A'`;
   }
 
   /** Get structured message class info from /sap/bc/adt/messageclass/{name} */
-  async getMessageClassInfo(name: string): Promise<MessageClassInfo> {
-    checkOperation(this.safety, OperationType.Read, 'GetMessageClassInfo');
-    const resp = await this.http.get(`/sap/bc/adt/messageclass/${encodeURIComponent(name)}`);
-    return parseMessageClass(resp.body);
+  async getMessageClassInfo(name: string, language?: string): Promise<MessageClassInfo> {
+    return getMessageClass(this.http, this.safety, name, language);
   }
 
   /** Read an object's text elements (CLAS/PROG/FUGR). Without `part`, every subobject that carries

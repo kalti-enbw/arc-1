@@ -5,6 +5,7 @@ import {
   formatKtdWriteReport,
   type KtdShortText,
   type KtdWriteReport,
+  type MessageClassMessage,
   rewriteKtdDocument,
 } from '../../adt/ddic-xml.js';
 import { checkOperation, OperationType } from '../../adt/safety.js';
@@ -19,9 +20,11 @@ import {
   vendorContentTypeForType,
 } from '../write-helpers.js';
 import type { SapWriteContext } from './context.js';
+import { verifySavedMessages } from './message-class.js';
 
 export async function writeMetadataUpdate(ctx: SapWriteContext, existingPackage?: string): Promise<ToolResult> {
   const { client, args, config, type, name, objectUrl, transport, invalidateWrittenObject } = ctx;
+  const language = args.language as string | undefined;
   const dryRun = type === 'SKTD' && args.dryRun === true;
   const prepare = async (current: AdtClient) => {
     if (type === 'SKTD') {
@@ -43,7 +46,9 @@ export async function writeMetadataUpdate(ctx: SapWriteContext, existingPackage?
         ),
       };
     }
-    const merged = await mergeMetadataWriteProperties(current, type, name, getMetadataWriteProperties(args));
+    const cloud = resolveWriteSystemType(config, current) === 'btp';
+    if (cloud && language) throw new Error('MSAG language requires a single on-premise target.');
+    const merged = await mergeMetadataWriteProperties(current, type, name, getMetadataWriteProperties(args), cloud);
     const body = buildCreateXml(
       type,
       name,
@@ -52,9 +57,18 @@ export async function writeMetadataUpdate(ctx: SapWriteContext, existingPackage?
       merged,
       config.language,
       config.username || (await current.getEffectiveUser()),
-      resolveWriteSystemType(config, current) === 'btp',
+      cloud,
     );
-    return { body, result: textResult(`Successfully updated ${type} ${name}.`) };
+    const messages = type === 'MSAG' ? (merged.messages as MessageClassMessage[]) : [];
+    const preserved = language
+      ? messages
+      : messages.filter((m) => m.selfExplanatory === false || m.documented === true);
+    return {
+      body,
+      preserved,
+      masterLanguage: merged._masterLanguage as string | undefined,
+      result: textResult(`Successfully updated ${type} ${name}.`),
+    };
   };
 
   // A preview validates the same transformation without reserving a snapshot.
@@ -64,7 +78,7 @@ export async function writeMetadataUpdate(ctx: SapWriteContext, existingPackage?
     const lock = await lockObject(current.http, current.safety, objectUrl, 'MODIFY', getCachedFeatures()?.abapRelease);
     let writeAttempted = false;
     try {
-      const { body, result } = await prepare(current);
+      const { body, preserved = [], result, masterLanguage } = await prepare(current);
       writeAttempted = true;
       await updateObject(
         current.http,
@@ -75,16 +89,11 @@ export async function writeMetadataUpdate(ctx: SapWriteContext, existingPackage?
         vendorContentTypeForType(type),
         transport ?? (lock.corrNr || undefined),
       );
-      const deleted = args.deleteMessages as string[] | undefined;
-      if (deleted?.length) {
-        const saved = await current.getMessageClassInfo(name);
-        if (saved.name !== name) throw new Error(`Saved MSAG ${name}, but could not verify its deleted messages.`);
-        const remaining = new Set(saved.messages.map((message) => message.number.padStart(3, '0')));
-        const retained = deleted.filter((number) => remaining.has(number));
-        if (retained.length)
-          throw new Error(`Saved MSAG ${name}, but messages ${retained.join(', ')} are still present.`);
+      const deleted = (args.deleteMessages as string[] | undefined) ?? [];
+      if (deleted.length || preserved.length)
+        await verifySavedMessages(current, name, deleted, preserved, language, masterLanguage);
+      if (deleted.length)
         return textResult(`Successfully updated MSAG ${name}. Deleted messages: ${deleted.join(', ')}.`);
-      }
       return result;
     } finally {
       try {
