@@ -11,12 +11,8 @@ import {
 } from './access-control-runtime.js';
 import { ActiveDdlReader, type ActiveDdlText } from './active-ddl-reader.js';
 import { CdsExtensionError, checkExtensionGrammar, ExtensionCatalog, skipAnnotations } from './cds-extension.js';
-import {
-  asciiTrim,
-  canonicalDataSourceName,
-  DataSourceNameError,
-  dataSourcePolicyFingerprint,
-} from './data-source-name.js';
+import { canonicalDataSourceName, DataSourceNameError, dataSourcePolicyFingerprint } from './data-source-name.js';
+import { identifyDirectSource, type ResolvedDirectDataSource } from './direct-source-identity.js';
 import { AdtApiError, AdtNetworkError, AdtSafetyError } from './errors.js';
 import { INTERNAL_DATA_OPERATIONS } from './internal-data-operations.js';
 import {
@@ -325,11 +321,6 @@ export interface CdsDependencyNode {
   children: CdsDependencyNode[];
 }
 
-export type ResolvedDirectDataSource =
-  | { kind: 'table'; name: string }
-  | { kind: 'cds'; name: string; ddlSource: string }
-  | { kind: 'classic-view' | 'structure' | 'unknown'; name: string };
-
 export interface DataSourcePolicyResolver {
   resolveDirectSource(name: string): Promise<ResolvedDirectDataSource>;
   readTableReplacement(name: string): Promise<TableReplacement | PhysicalTableContainer | undefined>;
@@ -546,55 +537,8 @@ export class DataSourceBlocklistGuard {
   }
 
   private async resolveDirectSource(name: string): Promise<ResolvedDirectDataSource> {
-    const requested = canonicalDataSourceName(name);
-    const canonicalSearchName = (displayName: string): string | undefined => {
-      // 7.50 decorates names with a parenthesized type label. Extract only that known suffix,
-      // then validate the RAW technical name before ASCII folding. Unicode uppercasing can turn
-      // invalid repository metadata such as `ſCARR` into an apparently exact `SCARR` match.
-      const match = asciiTrim(displayName).match(/^([^ ()]+)(?: \([^)]*\))?$/);
-      if (!match) return undefined;
-      try {
-        return canonicalDataSourceName(match[1]!, 'ADT repository search result');
-      } catch {
-        return undefined;
-      }
-    };
-    // NW 7.50 decorates exact names (for example "SCARR (Database Table)"
-    // and "X (Entity)"). Fuzzy search hits cannot prove source identity.
     this.metadataRequests += 1;
-    const matches = (await this.backend.searchObject(requested, 100)).filter(
-      (match) => canonicalSearchName(match.objectName) === requested,
-    );
-    const stobMatches = matches.filter((match) => match.objectType.toUpperCase().startsWith('STOB/'));
-    const ddlsMatches = matches.filter((match) => match.objectType.toUpperCase() === 'DDLS/DF');
-    const tableMatches = matches.filter((match) => match.objectType.toUpperCase() === 'TABL/DT');
-    const structureMatches = matches.filter((match) => match.objectType.toUpperCase() === 'TABL/DS');
-    const viewMatches = matches.filter((match) => match.objectType.toUpperCase() === 'VIEW/DV');
-
-    const competingKinds =
-      Number(stobMatches.length > 0) + Number(tableMatches.length > 0) + Number(viewMatches.length > 0);
-    if (competingKinds > 1) return { kind: 'unknown', name };
-
-    if (stobMatches.length > 0) {
-      const ddlSources = new Set<string>();
-      for (const match of [...stobMatches, ...ddlsMatches]) {
-        const sourceMatch = match.uri.match(/\/ddic\/ddl\/sources\/([^/?#]+)(?:\/source\/main)?(?:#|$)/i);
-        if (!sourceMatch?.[1]) continue;
-        try {
-          ddlSources.add(canonicalDataSourceName(decodeURIComponent(sourceMatch[1])));
-        } catch {
-          return { kind: 'unknown', name };
-        }
-      }
-      if (ddlSources.size !== 1) return { kind: 'unknown', name };
-      return { kind: 'cds', name, ddlSource: [...ddlSources][0]! };
-    }
-
-    if (tableMatches.length === 1) return { kind: 'table', name };
-    if (tableMatches.length > 1) return { kind: 'unknown', name };
-    if (viewMatches.length > 0) return { kind: 'classic-view', name };
-    if (structureMatches.length > 0) return { kind: 'structure', name };
-    return { kind: 'unknown', name };
+    return identifyDirectSource(name, await this.backend.searchObject(canonicalDataSourceName(name), 100));
   }
 
   private async proveTableEntity(name: string): Promise<CdsDependencyNode> {
