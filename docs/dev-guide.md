@@ -304,6 +304,12 @@ legacy XH also serves BAdIs; qualified source-unavailable cases can use an exact
 
 `src/handlers/read.ts` (case 'MSAG'/'MESSAGES'), `src/handlers/schemas.ts`, `src/handlers/tools.ts`, `src/adt/client.ts` (`getMessageClassInfo`)
 
+For MSAG writes (#1462), see `src/adt/message-class.ts` and `src/handlers/write/message-class.ts`.
+On 750, 758 and 816, `?all_languages=X` lists two-letter codes. Exact GETs take one SAP
+language key (`?language=S` reads Spanish, `?language=ES` reads English). The root language
+reports the session. PUT uses two letters. T100U flags are shared, so check other languages
+under lock before treating a missing number as new. This lookup applies to on-premise systems.
+
 ### Add source revision history read (VERSIONS / VERSION_SOURCE)
 
 `src/adt/client.ts`, `src/adt/xml-parser.ts`, `src/adt/types.ts`, `src/handlers/read.ts`, `src/handlers/schemas.ts`, `src/handlers/tools.ts`
@@ -694,17 +700,19 @@ Parse raw include bodies and bypass `cachedGet` for non-MAIN sections because it
 ### Procedural edits (`edit_unit` / `add_unit` / `edit_content`)
 
 `src/context/{unit-surgery,content-splice}.ts`, `src/handlers/write/unit-surgery.ts`
-PROG/INCL only (`edit_content` also TABL); `edit_content` requires a fresh hash and unique exact match;
-lock before read; `add_unit` appends at physical EOF without moving INCLUDEs;
+PROG/INCL only (`edit_content` also TABL and FUNC); `edit_content` requires a fresh hash and unique exact match;
+FUNC splices preserve the header, signature and ENDFUNCTION (`write/fm-splice.ts`).
+Refuse candidates containing column-one `*"` lines. SAP_BASIS 758 and 816 dropped them on save.
+Lock before read. `add_unit` appends at physical EOF without moving INCLUDEs;
 incomplete MODULEs are refused.
 
 **Background** (Add/modify procedural edits (`SAPWrite edit_unit` / `add_unit` / `edit_content`)):
 `src/context/unit-surgery.ts`, `src/handlers/write/unit-surgery.ts`, `src/handlers/{write,schemas,tools}.ts`, `src/authz/policy.ts`, tests.
-`edit_content` uses a required source hash and unique exact text match (PROG/INCL/TABL;
+`edit_content` uses a required source hash and unique exact text match (PROG/INCL/TABL/FUNC;
 offered under `SAP_SYSTEM_TYPE=onprem` and `auto`, including while detection is pending or reports BTP — only explicit `btp` selects the schema without it);
 `edit_unit`/`add_unit` use FORM/MODULE for on-prem PROG/INCL (including `INCL group=`);
 event blocks have no abaplint structure and stay unsupported.
-`add_unit` appends at physical EOF without moving INCLUDEs; both actions refuse incomplete MODULE structures.
+`add_unit` appends at physical EOF without moving INCLUDEs; both actions refuse incomplete MODULE structures, allow same-line trailing `"` comments on `ENDFORM.`/`ENDMODULE.`, and reject extra statements after the closing statement.
 Keep the fresh editable-source GET inside the SAP lock, without cached draft/version selection ([live evidence and scope](plans/2026-09-21-edit-unit-lock.md)).
 
 ### Source-write preview (`dryRun`)
@@ -716,7 +724,9 @@ An action that does not preview must refuse `dryRun` in `dryRunError`, never wri
 Admit source previews before resolving the object, verify the supplied source hash before compiling, and enforce the input, SAP-response and output bounds in `write/dry-run.ts`.
 Like the other dry runs, a preview skips `checkOperation(Update)` and the package gate; a `SAPRead` denial for the type refuses it.
 SAP re-encodes on save (CRLF, trailing blanks, final line break), so stored bytes can differ from `resultHash`.
-On 7.50 the versionless GET of a class test include returns 404 even when it exists, so its preview is refused.
+On 7.50 the first probe can leave a cached 404 for `testclasses`. Use `src/adt/source-read.ts` for editable reads.
+It checks the parent class before requesting the inactive view, so a first write leaves that URL unqueried until creation.
+A 404 on either follow-up refuses the edit, including unguarded initialization.
 
 ### SAPRead `grep` (#313)
 
@@ -734,13 +744,19 @@ rejects `grep`+`method` together), `src/adt/client.ts` (`getClassInclude`), `sch
 auto-detect `lhc_*`/`lcl_*`→implementations, `ltc_*`→testclasses
 
 **Background** (Extend edit_method for class-local includes (CCDEF/CCIMP)):
-`src/handlers/write/class-surgery.ts` (`detectLocalHandlerInclude` + `edit_method` include routing), `src/handlers/schemas.ts` (`validateSapWriteInput` accepts `include`), `tools.ts`, tests.
+`src/context/{method-surgery,abap-fragment}.ts`, `src/handlers/write/class-surgery.ts` (`detectLocalHandlerInclude` + `edit_method` include routing), `src/handlers/schemas.ts` (`validateSapWriteInput` accepts `include`), `tools.ts`, tests.
 Auto-detect: `lhc_*`/`lcl_*`→implementations, `ltc_*`→testclasses, `zif_X~method`→MAIN.
+`spliceMethod` validates method boundaries via abaplint (rejecting fragment parse failures and malformed boundaries without requiring full body syntax validation), allows same-line trailing `"` comments on `ENDMETHOD.`, refuses partial/mismatched/multi-block/out-of-block inputs, and preserves neighboring statements when a full-block replacement targets a method sharing its opening or closing line.
 
 ### Class-section surgery (#303)
 
 `src/adt/class-structure.ts`, `src/adt/client.ts`, `src/adt/xml-parser.ts`, `src/handlers/write/class-surgery.ts`
 client-side refuse-diff before PUT
+
+For global CLAS creates, replacements and surgery, `assertClassMethodLayout` checks the final main source
+when the target probe or configuration identifies 758. On 758 SP02 two `METHOD` starts on one physical
+line caused `STRING_LENGTH_TOO_LARGE` in `CL_OO_SOURCE_SCANNER_CLASS` and invalidated the session.
+A shared `ENDMETHOD. METHOD` boundary alone worked. Keep local includes and unknown releases out of this check.
 
 **Background** (Add CLAS class-section surgery (`add_method`/`delete_method`/`edit_method_signature`/`change_method_visibility`/`edit_class_definition`, #303)):
 `src/adt/class-structure.ts` (splice/diff helpers), `src/adt/client.ts` (`getClassStructure`), `src/adt/xml-parser.ts` (`parseClassStructure` — 7.50 split + 7.58+ unified shapes), `src/handlers/write/class-surgery.ts`, `src/handlers/{schemas,tools}.ts`, `src/authz/policy.ts`, tests + `objectstructure-clas-*` fixtures.
@@ -884,6 +900,18 @@ ADT **ignores `adtcore:masterLanguage`** on the SDO create body (live-verified) 
 Gate is per-type/release-adaptive (like read). Cross-release live-verified: a4h-2025 (816) all types create (DESD + DTDC full create→source→activate→read→delete);
 a4h (758) **EVTB/DSFD/DTDC/DRTY write works** (create→activate→delete), 816-only types return the clean 8.16+ error;
 npl (7.50) gates all (no crash).
+
+### SFPF layout actions
+
+`src/adt/sfpf.ts` drives the server-driven *simple actions* of the Adobe form object (`upload`,
+`download`, `downloadxsd`); the AFF JSON stays on the generic engine. Evidence:
+`docs/research/abap-types/types/sfpf.md`. Gotchas (live 816): the action input must carry the blue
+context (`objectUri`, `OBJECT_NAME`, `model_version`) or SAP answers OK without content; results are
+double base64 (`uiInfo/content` = JSON `{"file": base64}`); `downloadxsd` is the v1 (UPPER-CASE)
+schema; uploads target the form's current version and are read back, and an active form with a pending
+inactive version is refused (SAP stores that upload under an empty name). A source update of an active form PUTs the source and then the active metadata with `header.description` under one lock (`activeFormMetadataForSave` in `server-driven.ts`); without the metadata PUT the draft has no layout. Create passes `header.abapLanguageVersion` of the AFF source into the create body (`affHeaderLanguageVersion`): SAP ignores the AFF header for it, and `CL_FP_FORM_READER` rejects non-cloudDevelopment forms as "legacy". Routing: `SAPRead`
+`include=layout|schema` in `read.ts`, `SAPWrite update include=layout` in `write-helpers.ts` →
+`write/sfpf.ts`; include rules in `object-types.ts` (`SAPREAD_TYPE_INCLUDES`, `sapWriteIncludeError`).
 
 ### SMBC source validation
 
@@ -1746,7 +1774,7 @@ Docker/npx/stdio instead: [docs_page/deployment.md](../docs_page/deployment.md).
 | `SAP_GZIP_DATAPREVIEW_BODY` | Default-off WAF compatibility: gzip only non-empty POST bodies on exact `/datapreview/{freestyle,ddic}` collection paths; prefer a scoped gateway rule exclusion and require security approval |
 | `ARC1_PORT` / `ARC1_HTTP_ADDR` | HTTP port (8080) / full bind address |
 | `ARC1_SERVER_NAME` / `--server-name` | Server name advertised in the MCP handshake (default `arc-1`); use a unique value per direct-connect instance |
-| `ARC1_SYSTEM_LABEL` / `--system-label` | Optional model-facing single-target label (one normalized line, max 160 characters); prepended to server instructions for clients that hide the handshake name; ignored in multi-target mode |
+| `ARC1_SYSTEM_LABEL` / `--system-label` | Optional model-facing single-target label (one normalized line, max 160 characters); prepended to server instructions and each visible tool description for clients that hide the handshake name; ignored in multi-target mode |
 | `SAP_BLOCKED_DATA_SOURCES` | Experimental exact-name data-source blocklist (default empty/off). Narrows, never enables; strict SQL subset + live CDS/replacement lineage; fails closed. Adds SAP metadata calls, no cache |
 | `SAP_OIDC_ISSUER` / `SAP_OIDC_AUDIENCE` | OIDC JWT validation |
 | `ARC1_OAUTH_DCR_REDIRECT_URI_PATTERNS` | Optional DCR return-address allowlist (globs); also narrows existing client_ids |
@@ -1807,6 +1835,7 @@ src/
 │   ├── search.ts, query.ts, activate.ts, navigate.ts, diagnose.ts, git.ts, transport.ts, context.ts, lint.ts, manage.ts
 │   ├── object-types.ts         # type normalization, SLASH_TYPE_MAP/EVIDENCE, objectBasePath, LLM arg-stripping
 │   ├── write-helpers.ts        # buildCreateXml, pre-write gates, server-driven write engine, package enforcement
+│   ├── pre-write-syntax-check.ts # checkBeforeWrite: SAP check of proposed source + per-call outcome notice
 │   ├── cds-hints.ts            # CDS dependency/impact hints + reserved-keyword guard
 │   ├── tool-registry.ts        # SINGLE SOURCE of per-tool type tables ({type,btp} rows → derived ONPREM/BTP arrays)
 │   ├── feature-cache.ts        # cached ADT discovery + features, keyed by target/destination (ALS fallback)
