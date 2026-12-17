@@ -19,6 +19,7 @@ import {
   ALLOWED_TREE,
   acmQuery,
   acmTables,
+  addPfcgMapping,
   dd08b,
 } from '../../helpers/acm-runtime.js';
 
@@ -560,6 +561,44 @@ describe('merged access-control runtime condition of an entry entity', () => {
   });
 
   it.each([
+    ['a toggle state', 'TOGGLE_RUNTIME_STATE( NAME => BUPA_DATA_CONTROLLER ) IS NOT INITIAL', 'IS NOT INITIAL'],
+    ['a switch state', 'SWITCH_RUNTIME_STATE( NAME => EPPM_ENTERPRISE_PROJECT_AUTH ) IS INITIAL', 'IS INITIAL'],
+    ['an SACF check', 'SACF_CHECK_IN_USE( NAME => SIT2_TYPE, OBJECT => S_SITNTYPE ) IS NOT INITIAL', 'IS NOT INITIAL'],
+    ['an optional element', 'OPTIONAL_ELEMENT_EXISTS( NAME => _TOSELFOPTIONALFALSE ) IS NOT INITIAL', 'IS NOT INITIAL'],
+  ] as const)('admits %s, which SAP evaluates from the system state', async (_, cond, op) => {
+    await expect(prove(withLeaf({ path: 'FIELDVIEW', op, cond })).run).resolves.toEqual([]);
+  });
+
+  it.each([
+    [
+      'an own element',
+      'FIELDVIEW',
+      "( ABAPLANGUAGEVERSION ) = ASPECT PFCG_AUTH( S_ABPLNGVS IN SCENARIO ABAP_LANGUAGE_VERSION, ABP_LNG_VS, ACTVT = '03' )",
+      '=',
+    ],
+    ['the caller only', 'NOVIEW', "( ) = ASPECT PFCG_AUTH( B_BUPA_CRS IN SCENARIO FSBP_RATINGS, ACTVT = '03' )", '='],
+    [
+      'a quoted scenario name',
+      'FIELDVIEW',
+      "( WAREHOUSE ) = ASPECT PFCG_AUTH( S_X IN SCENARIO '/SCWM/WHSE_ACTIVITY_CHECK', LGNUM, ACTVT = 'F4' )",
+      '=',
+    ],
+    [
+      'a date range',
+      'FIELDVIEW',
+      "( BILLINGDOCUMENTDATE ) ?= ASPECT PFCG_AUTH( S_BRWS_TIM IN SCENARIO EXTERNAL_AUDIT, DATE, DOBJ = '/SAIS/ACC_DOC' )",
+      '?=',
+    ],
+  ] as const)('admits an SACF scenario on %s', async (_, path, cond, op) => {
+    await expect(prove(withLeaf({ path, aspect: 'PFCG_AUTH', op, cond })).run).resolves.toEqual([]);
+  });
+
+  it('admits an element whose name contains SCENARIO', async () => {
+    const leaf: AcmNode = { path: 'FIELDVIEW', op: '=', cond: "VALIDATIONSCENARIOID = 'FINCS'" };
+    await expect(prove(withLeaf(leaf)).run).resolves.toEqual([]);
+  });
+
+  it.each([
     [
       'a user-defined aspect',
       '( RESPONSIBLE ) = ASPECT USER_BUSINESS_PARTNER_NUMBER',
@@ -567,20 +606,62 @@ describe('merged access-control runtime condition of an entry entity', () => {
       /user-defined aspect/,
     ],
     [
-      'a PFCG mapping',
-      "( { PARTNER } ) = ASPECT PFCG_AUTH( B_BUP_DCPD, PFCG_MAPPING = I_BPAUTH, ACTVT = '03' )",
-      { aspect: 'PFCG_AUTH' },
-      /mapping/,
+      'a configuration function off an own element',
+      "CUSTOM_CONFIGURATION_VALUES( ENTITY => I_CONFIG, FIELD => VALUE, QUANTIFIER => EXISTS ) = 'X'",
+      { path: 'NOVIEW' },
+      /configuration function/,
     ],
     [
-      'a DCL function',
-      "CUSTOM_CONFIGURATION_VALUES( ENTITY => I_CONFIG, FIELD => VALUE, QUANTIFIER => EXISTS ) = 'X'",
+      'a configuration function whose operator differs from the text',
+      "CUSTOM_CONFIGURATION_VALUES( ENTITY => I_CONFIG, FIELD => VALUE ) = 'X'",
+      { op: '<>' },
+      /configuration function/,
+    ],
+    [
+      'a configuration function with a further argument',
+      "CUSTOM_CONFIGURATION_VALUES( ENTITY => I_CONFIG, FIELD => VALUE, PARAMETERS => P_X ) = 'X'",
+      {},
+      /uses a function/,
+    ],
+    [
+      'a configuration function compared with an element',
+      'CUSTOM_CONFIGURATION_VALUES( ENTITY => I_CONFIG, FIELD => VALUE ) = COMPANYCODE',
+      {},
+      /uses a function/,
+    ],
+    [
+      'a configuration function followed by another condition',
+      "CUSTOM_CONFIGURATION_VALUES( ENTITY => I_CONFIG, FIELD => VALUE ) = 'X' OR CONTEXT_NODE_EXISTS( NAME => N ) = 'X'",
+      {},
+      /uses a function/,
+    ],
+    [
+      'a system-state function with an object it does not take',
+      'TOGGLE_RUNTIME_STATE( NAME => BUPA_CHECK, OBJECT => S_X ) IS NOT INITIAL',
+      { op: 'IS NOT INITIAL' },
+      /system-state function/,
+    ],
+    [
+      'a system-state function off an own element',
+      'TOGGLE_RUNTIME_STATE( NAME => BUPA_CHECK ) IS NOT INITIAL',
+      { path: 'NOVIEW', op: 'IS NOT INITIAL' },
+      /system-state function/,
+    ],
+    [
+      'a system-state function whose operator differs from the text',
+      'SWITCH_RUNTIME_STATE( NAME => EPPM_AUTH ) IS INITIAL',
+      { op: 'IS NOT INITIAL' },
+      /system-state function/,
+    ],
+    [
+      'a system-state function compared with a literal',
+      "TOGGLE_RUNTIME_STATE( NAME => BUPA_CHECK ) = 'X'",
       {},
       /function/,
     ],
     [
-      'a system-state function',
-      'TOGGLE_RUNTIME_STATE( NAME => BUPA_CHECK ) IS NOT INITIAL',
+      'a context-node function',
+      'CONTEXT_NODE_EXISTS( NAME => SOME_NODE ) IS NOT INITIAL',
       { op: 'IS NOT INITIAL' },
       /function/,
     ],
@@ -591,10 +672,16 @@ describe('merged access-control runtime condition of an entry entity', () => {
       /parameter/,
     ],
     [
-      'an SACF scenario',
-      '( BUKRS ) = ASPECT PFCG_AUTH( F_X, BUKRS IN SCENARIO S_Y )',
+      'a scenario clause without a scenario',
+      '( BUKRS ) = ASPECT PFCG_AUTH( F_X IN SCENARIO, BUKRS )',
       { aspect: 'PFCG_AUTH' },
-      /scenario/,
+      /not a whitelisted/,
+    ],
+    [
+      'IN without SCENARIO',
+      '( BUKRS ) = ASPECT PFCG_AUTH( F_X IN S_Y, BUKRS )',
+      { aspect: 'PFCG_AUTH' },
+      /not a whitelisted/,
     ],
     ['an enumeration constant', 'STATUS = #ZSTATUS.#ACTIVE', {}, /enumeration/],
     [
@@ -731,6 +818,214 @@ describe('merged access-control runtime condition of an entry entity', () => {
     await expect(partial).rejects.toThrow(/omitted a requested column/);
   });
 
+  describe('PFCG mappings', () => {
+    const company =
+      "( { COMPANYCODE } ) = ASPECT PFCG_AUTH( F_CC_HIER, PFCG_MAPPING = I_COMPANYCODEHIERAUTH, ACTVT = '03' )";
+    const mapped = (cond: string, shape: Partial<Extract<AcmNode, { path: string }>> = {}): AcmTables => {
+      const tables = withLeaf({ path: 'FIELDVIEW', aspect: 'PFCG_AUTH', op: '=', ...shape, cond });
+      addPfcgMapping(tables, 'I_COMPANYCODEHIERAUTH', 'F_CC_HIER', 'I_COMPANYCODEHIERSUBTREE');
+      return tables;
+    };
+    const subtree = { path: 'I_COMPANYCODEHIERAUTH', entity: 'I_COMPANYCODEHIERSUBTREE', origin: 'mapping' };
+
+    it('returns the data source of a mapping and reads only the mapping and its policy', async () => {
+      const { run, statements } = prove(mapped(company));
+      await expect(run).resolves.toEqual([subtree]);
+      expect(statements.slice(-2)).toEqual([
+        "SELECT NAME, PARENT_ID, PARENT_TYPE, AUTH_OBJECT, SACF_SCENARIO, MAPPING_VIEW_ENTITYNAME, DATASOURCE_NAME FROM ACMPFCGMAPPING WHERE NAME IN ('I_COMPANYCODEHIERAUTH')",
+        expect.stringMatching(/^SELECT ID, CREATED_AT FROM ACMAGGREGATE WHERE ID IN \('AC0A0+1'\)$/),
+      ]);
+    });
+
+    it.each([
+      [
+        'a mapped group next to a plain field',
+        "( { PROFITCENTER, CONTROLLINGAREA }, GLACCOUNT ) = ASPECT PFCG_AUTH( F_CC_HIER, PFCG_MAPPING = I_COMPANYCODEHIERAUTH, KSTAR, ACTVT = '03' )",
+      ],
+      [
+        'a mapping within an SACF scenario',
+        "( { COMPANYCODE } ) = ASPECT PFCG_AUTH( F_CC_HIER IN SCENARIO S_Y, PFCG_MAPPING = I_COMPANYCODEHIERAUTH, ACTVT = '03' )",
+      ],
+      [
+        'a mapping without further fields',
+        '( { COMPANYCODE } ) = ASPECT PFCG_AUTH( F_CC_HIER, PFCG_MAPPING = I_COMPANYCODEHIERAUTH )',
+      ],
+    ])('admits %s', async (_, cond) => {
+      await expect(prove(mapped(cond)).run).resolves.toEqual([subtree]);
+    });
+
+    it('returns a path target and a mapping source of one leaf, each once', async () => {
+      const cond =
+        "( { _ACCESSCONTROLSOURCE.BUSINESSPARTNER } ) = ASPECT PFCG_AUTH( B_BUP_DCPD, PFCG_MAPPING = I_BPDATACONTROLLERAUTH, ACTVT = '03' )";
+      const tables = acmTables(E, [
+        { logic: 'OR', arity: 2 },
+        { path: 'PATHVIEW', aspect: 'PFCG_AUTH', op: '=', cond },
+        { path: 'PATHVIEW', aspect: 'PFCG_AUTH', op: '=', cond: cond.replace('CONTROLLERAUTH', 'CONTROLLERPRPSAUTH') },
+      ]);
+      tables.DD08B = [dd08b(E, '_ACCESSCONTROLSOURCE', 'I_BUSINESSPARTNER')];
+      addPfcgMapping(tables, 'I_BPDATACONTROLLERAUTH', 'B_BUP_DCPD', 'I_BPDATACONTROLLERUSAGE');
+      addPfcgMapping(tables, 'I_BPDATACONTROLLERPRPSAUTH', 'B_BUP_DCPD', 'I_BPDATACONTROLLERUSAGE');
+      await expect(prove(tables).run).resolves.toEqual([
+        { path: '_ACCESSCONTROLSOURCE', entity: 'I_BUSINESSPARTNER' },
+        { path: 'I_BPDATACONTROLLERAUTH', entity: 'I_BPDATACONTROLLERUSAGE', origin: 'mapping' },
+      ]);
+    });
+
+    it.each([
+      ['a group without a mapping', "( { COMPANYCODE } ) = ASPECT PFCG_AUTH( F_CC_HIER, BUKRS, ACTVT = '03' )"],
+      [
+        'a mapping without a group',
+        "( COMPANYCODE ) = ASPECT PFCG_AUTH( F_CC_HIER, PFCG_MAPPING = I_COMPANYCODEHIERAUTH, ACTVT = '03' )",
+      ],
+      [
+        'two groups',
+        '( { COMPANYCODE }, { LEDGER } ) = ASPECT PFCG_AUTH( F_CC_HIER, PFCG_MAPPING = I_COMPANYCODEHIERAUTH )',
+      ],
+      [
+        'two mappings',
+        '( { COMPANYCODE } ) = ASPECT PFCG_AUTH( F_CC_HIER, PFCG_MAPPING = I_COMPANYCODEHIERAUTH, PFCG_MAPPING = I_X )',
+      ],
+      [
+        'a nested group',
+        '( { { COMPANYCODE } } ) = ASPECT PFCG_AUTH( F_CC_HIER, PFCG_MAPPING = I_COMPANYCODEHIERAUTH )',
+      ],
+      [
+        'a mapping name as literal',
+        "( { COMPANYCODE } ) = ASPECT PFCG_AUTH( F_CC_HIER, PFCG_MAPPING = 'I_COMPANYCODEHIERAUTH' )",
+      ],
+    ])('refuses %s', async (_, cond) => {
+      await refusal(mapped(cond), /not a whitelisted/);
+    });
+
+    it('refuses a mapping compared with ?=', async () => {
+      await refusal(mapped(company.replace(') =', ') ?='), { op: '?=' }), /not a whitelisted/);
+    });
+
+    it.each([
+      [
+        'a mapping missing from the policies',
+        (t: AcmTables): void => {
+          t.ACMPFCGMAPPING = [];
+        },
+        /mapping I_COMPANYCODEHIERAUTH is missing/,
+      ],
+      [
+        'an ambiguous mapping',
+        (t: AcmTables): void => addPfcgMapping(t, 'I_COMPANYCODEHIERAUTH', 'F_CC_HIER', 'I_OTHER'),
+        /is ambiguous/,
+      ],
+      [
+        'another authorization object',
+        (t: AcmTables): void => {
+          t.ACMPFCGMAPPING![0]!.AUTH_OBJECT = 'F_OTHER';
+        },
+        /not a plain data-source mapping/,
+      ],
+      [
+        'an SACF scenario on the mapping',
+        (t: AcmTables): void => {
+          t.ACMPFCGMAPPING![0]!.SACF_SCENARIO = 'S_Y';
+        },
+        /not a plain data-source mapping/,
+      ],
+      [
+        'a mapping view',
+        (t: AcmTables): void => {
+          t.ACMPFCGMAPPING![0]!.MAPPING_VIEW_ENTITYNAME = 'I_VIEW';
+        },
+        /not a plain data-source mapping/,
+      ],
+      [
+        'another parent type',
+        (t: AcmTables): void => {
+          t.ACMPFCGMAPPING![0]!.PARENT_TYPE = 'ROLE';
+        },
+        /not a plain data-source mapping/,
+      ],
+      [
+        'an invalid data source',
+        (t: AcmTables): void => {
+          t.ACMPFCGMAPPING![0]!.DATASOURCE_NAME = '';
+        },
+        /not an access-control artifact name/,
+      ],
+      [
+        'a missing policy',
+        (t: AcmTables): void => {
+          t.ACMAGGREGATE = [];
+        },
+        /access policy of PFCG mapping I_COMPANYCODEHIERAUTH is missing/,
+      ],
+      [
+        'a policy newer than the header',
+        (t: AcmTables): void => {
+          t.ACMAGGREGATE![0]!.CREATED_AT = '20230324070447.4863521 ';
+        },
+        /older than a PFCG mapping policy/,
+      ],
+    ] as const)('refuses %s', async (_, change, reason) => {
+      const tables = mapped(company);
+      change(tables);
+      await refusal(tables, reason);
+    });
+
+    it('admits a policy created in the same instant as the header', async () => {
+      const tables = mapped(company);
+      tables.ACMAGGREGATE![0]!.CREATED_AT = ACM_CHANGED_AT;
+      await expect(prove(tables).run).resolves.toEqual([subtree]);
+    });
+
+    it('refuses more than 16 mappings', async () => {
+      const leaves: AcmNode[] = Array.from({ length: 17 }, (_, index) => ({
+        path: 'FIELDVIEW',
+        aspect: 'PFCG_AUTH',
+        op: '=',
+        cond: `( { COMPANYCODE } ) = ASPECT PFCG_AUTH( F_CC_HIER, PFCG_MAPPING = I_MAP_${index} )`,
+      }));
+      await refusal(acmTables(E, [{ logic: 'OR', arity: 17 }, ...leaves]), /more than 16 PFCG mappings/);
+    });
+  });
+
+  describe('configuration functions', () => {
+    const configured = (entity: string, rest = ', QUANTIFIER => EXISTS'): AcmNode => ({
+      path: 'FIELDVIEW',
+      op: '=',
+      cond: `CUSTOM_CONFIGURATION_VALUES( ENTITY => ${entity}, FIELD => CONFIG_VALUE${rest} ) = 'X'`,
+    });
+    const source = (entity: string) => ({
+      path: 'CUSTOM_CONFIGURATION_VALUES',
+      entity,
+      origin: 'configuration',
+    });
+
+    it('returns each configuration entity once, without further reads', async () => {
+      const tree = [
+        { logic: 'OR', arity: 3 },
+        configured('I_CONFIG'),
+        configured('/NS/CONFIG'),
+        configured('I_CONFIG'),
+      ];
+      const { run, statements } = prove(acmTables(E, tree as AcmNode[]));
+      await expect(run).resolves.toEqual([source('I_CONFIG'), source('/NS/CONFIG')]);
+      expect(statements).toHaveLength(9);
+    });
+
+    it.each(['', ', QUANTIFIER => ALL'])('admits the arguments "%s"', async (rest) => {
+      await expect(prove(withLeaf(configured('I_CONFIG', rest))).run).resolves.toEqual([source('I_CONFIG')]);
+    });
+
+    it('refuses more than 16 configuration entities', async () => {
+      const leaves = Array.from({ length: 17 }, (_, index) => configured(`I_CONFIG_${index}`));
+      await refusal(acmTables(E, [{ logic: 'OR', arity: 17 }, ...leaves]), /more than 16 configuration entities/);
+    });
+  });
+
+  it('refuses a truncated condition text', async () => {
+    const tables = acmTables(E);
+    tables.ACMACCONDITION![0]!.COND_CANON_EXTUSE = 'X';
+    await refusal(tables, /truncated condition text/);
+  });
+
   describe('association paths', () => {
     const path = (cond: string, shape: Partial<Extract<AcmNode, { path: string }>> = {}): AcmNode => ({
       path: 'PATHVIEW',
@@ -771,6 +1066,17 @@ describe('merged access-control runtime condition of an entry entity', () => {
         ),
         [dd08b(E, '_SERVICEDOCUMENT', 'I_SRVCDOCBYDOCUMENTTYPE', 'W')],
         [{ path: '_SERVICEDOCUMENT', entity: 'I_SRVCDOCBYDOCUMENTTYPE' }],
+      ],
+      [
+        'a path checked in an SACF scenario',
+        path(
+          "( _TYPE.SITNANCHOROBJECTSOT ) = ASPECT PFCG_AUTH( S_SITNTYPE IN SCENARIO SIT2_TYPE, SITAOSOT, ACTVT = '03' )",
+          {
+            aspect: 'PFCG_AUTH',
+          },
+        ),
+        [dd08b(E, '_TYPE', 'I_SITNTYPE')],
+        [{ path: '_TYPE', entity: 'I_SITNTYPE' }],
       ],
       [
         'a path compared with the user aspect',

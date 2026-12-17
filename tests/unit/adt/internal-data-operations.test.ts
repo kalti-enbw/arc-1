@@ -29,11 +29,13 @@ describe('internal data-operation registry', () => {
   it('inventories exactly the sources ARC-1 reads for its own features', () => {
     expect(internalDataSources()).toEqual([
       'ACMACCONDITION',
+      'ACMAGGREGATE',
       'ACMDCLMETADATAEN',
       'ACMDCLMETADATAIE',
       'ACMDCLMETADATAIN',
       'ACMDTCONDITION',
       'ACMENTITYSTATUS',
+      'ACMPFCGMAPPING',
       'ACMROLE',
       'ACMRTCOND',
       'ACMRTHEADER',

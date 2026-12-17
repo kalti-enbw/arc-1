@@ -10,9 +10,12 @@
  * quantified, filtered or parameterized with constants and the session. Every association is resolved
  * from the active association catalog (DD08B) of the entity the step starts from, never from the entity
  * the condition was inherited from, and every entity a path reads is returned to the caller, which must
- * prove its SQL lineage. User-defined aspects, PFCG mappings, DCL functions, quantifiers outside paths,
- * parameters, SACF scenarios, runtime inheritance and any unknown value are refused. The header must not
- * be older than any contributing role (both UTC), found through the role and inheritance metadata.
+ * prove its SQL lineage. A PFCG mapping is resolved through its access policy (ACMPFCGMAPPING) to the
+ * data source SAP reads it from, which is returned the same way, as is the entity that
+ * CUSTOM_CONFIGURATION_VALUES names in the condition text. User-defined aspects, other DCL
+ * functions, quantifiers outside paths, parameters, runtime inheritance, truncated condition texts and
+ * any unknown value are refused. The header must not be older than any contributing role or mapping
+ * policy (all UTC), found through the role and inheritance metadata.
  */
 
 import { buildTableQuerySql } from './table-query.js';
@@ -36,6 +39,8 @@ const MAX_INHERITANCE_ROUNDS = 10;
 const MAX_CONTRIBUTORS = 64;
 const MAX_PATH_STEPS = 8;
 const MAX_PATH_ASSOCIATIONS = 32;
+const MAX_MAPPINGS = 16;
+const MAX_CONFIGURATIONS = 16;
 /** DD08B target kinds: table, CDS entity, view entity, projection view. The caller proves their lineage. */
 const PATH_TARGET_KINDS = new Set(['T', 'B', 'W', 'R']);
 const QUANTIFIERS = new Set(['ALL', 'EXISTS']);
@@ -74,16 +79,35 @@ const KEYWORDS = new Set([
   'EXISTS',
 ]);
 /** Markers of a condition that reads configuration, parameters or another entity. */
-const REFUSED_MARKERS = ['=>', 'PFCG_MAPPING', '$PARAMETERS', 'SCENARIO', '.#'];
+const REFUSED_MARKERS = ['=>', '$PARAMETERS', '.#'];
+/**
+ * A DCL function that SAP evaluates to true or false before the statement runs, from the switch,
+ * toggle or SACF state of the system or from the entity's own metadata; it reads no table of the
+ * statement. Only SACF_CHECK_IN_USE takes an object.
+ */
+const STATE_FUNCTION =
+  /^(?<name>TOGGLE_RUNTIME_STATE|SWITCH_RUNTIME_STATE|SACF_CHECK_IN_USE|OPTIONAL_ELEMENT_EXISTS)\s*\(\s*NAME\s*=>\s*[A-Z0-9_/]{1,40}(?<object>\s*,\s*OBJECT\s*=>\s*[A-Z0-9_/]{1,40})?\s*\)\s+IS\s+(?<negated>NOT\s+)?INITIAL$/;
+
+/**
+ * A DCL function that compares a field of another entity, a customizing view, with a literal. The
+ * condition text is the only place that names the entity.
+ */
+const CONFIGURATION_VALUES =
+  /^CUSTOM_CONFIGURATION_VALUES\s*\(\s*ENTITY\s*=>\s*(?<entity>[A-Z0-9_/]{1,30})\s*,\s*FIELD\s*=>\s*[A-Z0-9_/]{1,30}(?:\s*,\s*QUANTIFIER\s*=>\s*(?:EXISTS|ALL))?\s*\)\s*=\s*'(?:[^']|'')*'$/;
 
 type Row = Record<string, string>;
 type Filter = { field: string; op: '=' | 'IN'; value: string };
 type Token = { kind: 'literal' | 'number' | 'session' | 'word' | 'symbol'; text: string };
 
-/** An entity an access-control path reads, with the first association chain that reaches it. */
+/**
+ * An entity an access condition reads: through the first association chain that reaches it, as the
+ * data source of a PFCG mapping (`path` is then the mapping name), or as the configuration entity of a
+ * DCL function (`path` is then the function name).
+ */
 export interface AccessControlPathTarget {
   path: string;
   entity: string;
+  origin?: 'mapping' | 'configuration';
 }
 
 const refuse = (message: string) => new AccessControlRuntimeError(message);
@@ -157,7 +181,7 @@ async function selectIn(
 
 function tokenize(text: string): Token[] | undefined {
   const pattern =
-    /\s*(?:('(?:[^']|'')*')|([+-]?\d+(?:\.\d+)?)(?![\w/$.])|(\$SESSION\.[A-Z_]+)(?![\w/$.])|([A-Z_/][A-Z0-9_/]*)(?![A-Z0-9_/$])|(\?=|<>|<=|>=|[=<>(),.[\]:]))/iy;
+    /\s*(?:('(?:[^']|'')*')|([+-]?\d+(?:\.\d+)?)(?![\w/$.])|(\$SESSION\.[A-Z_]+)(?![\w/$.])|([A-Z_/][A-Z0-9_/]*)(?![A-Z0-9_/$])|(\?=|<>|<=|>=|[=<>(),.[\]:{}]))/iy;
   const tokens: Token[] = [];
   let offset = 0;
   while (offset < text.length) {
@@ -177,7 +201,10 @@ function tokenize(text: string): Token[] | undefined {
 
 /** Leaf forms by PATH_TYPE: own elements only, no element at all, or at least one association path. */
 type LeafForm = 'own' | 'none' | 'path';
-type ParsedLeaf = { operator: string; aspect: string; paths: string[][] };
+type Mapping = { name: string; object: string };
+type ParsedLeaf = { operator: string; aspect: string; paths: string[][]; mapping?: Mapping };
+/** What one leaf reads beyond the entity: association chains, PFCG mappings and configuration entities. */
+type LeafReads = { paths: string[][]; mappings: Mapping[]; configurations: string[] };
 
 /**
  * Parse one whitelisted leaf form. Returns the comparison operator, the aspect it uses and the
@@ -245,28 +272,52 @@ function parseLeaf(tokens: Token[], form: LeafForm, quantifier: string): ParsedL
       steps.push(step.text);
     }
   };
-  // ASPECT PFCG_AUTH( object {, field [= 'value']} ) without mapping, scenario or other options.
+  // ASPECT PFCG_AUTH( object [IN SCENARIO name] {, field [= 'value'] | , PFCG_MAPPING = name} ) without
+  // other options. An SACF scenario only switches the caller's authorization check on or off; a
+  // mapping names an access policy whose data source the caller must prove.
+  let mapping: Mapping | undefined;
   const pfcgAuth = (): boolean => {
-    if (!take('word', 'ASPECT') || !take('word', 'PFCG_AUTH') || !take('symbol', '(') || !take('word')) return false;
+    if (!take('word', 'ASPECT') || !take('word', 'PFCG_AUTH') || !take('symbol', '(')) return false;
+    const object = take('word');
+    if (!object) return false;
+    if (take('word', 'IN') && !(take('word', 'SCENARIO') && (take('word') ?? take('literal')))) return false;
     while (take('symbol', ',')) {
+      if (take('word', 'PFCG_MAPPING')) {
+        const mapped = take('symbol', '=') && take('word');
+        if (!mapped || mapping) return false;
+        mapping = { name: mapped.text, object: object.text };
+        continue;
+      }
       if (!name()) return false;
       if (take('symbol', '=') && !take('literal')) return false;
     }
     return take('symbol', ')') !== undefined;
   };
   const done = (operator: string, aspect = ''): ParsedLeaf | undefined =>
-    index === tokens.length && (form === 'path') === paths.length > 0 ? { operator, aspect, paths } : undefined;
+    index === tokens.length && (form === 'path') === paths.length > 0
+      ? { operator, aspect, paths, ...(mapping && { mapping }) }
+      : undefined;
 
   if (quantifier && !take('word', quantifier)) return undefined;
   if (take('symbol', '(')) {
-    // ( ) = ASPECT PFCG_AUTH(...) checks only the caller; ( e1, e2 ) = ... compares elements.
+    // ( ) = ASPECT PFCG_AUTH(...) checks only the caller; ( e1, e2 ) = ... compares elements, and one
+    // group { e1, e2 } is compared through the PFCG mapping, which it requires.
+    let grouped = false;
+    const item = (): boolean => {
+      if (!take('symbol', '{')) return operand();
+      if (grouped || !operand()) return false;
+      grouped = true;
+      while (take('symbol', ',')) if (!operand()) return false;
+      return take('symbol', '}') !== undefined;
+    };
     if (form !== 'none') {
-      if (!operand()) return undefined;
-      while (take('symbol', ',')) if (!operand()) return undefined;
+      if (!item()) return undefined;
+      while (take('symbol', ',')) if (!item()) return undefined;
     }
     if (!take('symbol', ')')) return undefined;
     const operator = take('symbol', '=') ?? (form !== 'none' ? take('symbol', '?=') : undefined);
-    return operator && pfcgAuth() ? done(operator.text, 'PFCG_AUTH') : undefined;
+    if (!operator || !pfcgAuth() || grouped !== (mapping !== undefined)) return undefined;
+    return mapping && operator.text !== '=' ? undefined : done(operator.text, 'PFCG_AUTH');
   }
   if (form === 'none' || !operand()) return undefined;
   const compared = comparison();
@@ -287,9 +338,10 @@ function parseLeaf(tokens: Token[], form: LeafForm, quantifier: string): ParsedL
 
 /**
  * Validate one runtime leaf against its access condition and return the association chains it
- * follows; `position` only labels the refusal.
+ * follows, the PFCG mappings it uses and the configuration entities it names; `position` only labels the refusal.
  */
-function checkLeaf(entity: string, runtime: Row, definition: Row, position: number): string[][] {
+function checkLeaf(entity: string, runtime: Row, definition: Row, position: number): LeafReads {
+  const none: LeafReads = { paths: [], mappings: [], configurations: [] };
   const at = `leaf ${position}`;
   const pathType = value(definition, 'PATH_TYPE');
   const aspect = value(definition, 'ASPECT_TYPE');
@@ -297,6 +349,8 @@ function checkLeaf(entity: string, runtime: Row, definition: Row, position: numb
   const quantifier = value(definition, 'QUANTIFIER_CANON');
   const text = value(definition, 'COND_CANON').toUpperCase();
   if (value(definition, 'ENTITY_ID').toUpperCase() !== entity) throw refuse(`${at} belongs to another entity`);
+  // SAP keeps only the first 1,333 characters in COND_CANON; the rest could hold anything.
+  if (value(definition, 'COND_CANON_EXTUSE')) throw refuse(`${at} has a truncated condition text`);
   if (
     value(definition, 'CONDITION_TYPE') ||
     value(runtime, 'CONDITION_TYPE') ||
@@ -316,10 +370,30 @@ function checkLeaf(entity: string, runtime: Row, definition: Row, position: numb
     throw refuse(`${at} has a quantifier other than ALL or EXISTS over an association path`);
   }
   if (aspect === 'GENERIC') throw refuse(`${at} uses a user-defined aspect`);
-  if (REFUSED_MARKERS.some((marker) => text.includes(marker))) {
-    throw refuse(`${at} uses a function, mapping, parameter, scenario or enumeration`);
+  const state = STATE_FUNCTION.exec(text)?.groups;
+  if (state) {
+    const checked = `IS ${state.negated ? 'NOT ' : ''}INITIAL`.slice(0, COMP_OPER_LENGTH);
+    if (
+      pathType !== 'FIELDVIEW' ||
+      aspect ||
+      checked !== operator ||
+      (state.object && state.name !== 'SACF_CHECK_IN_USE')
+    ) {
+      throw refuse(`${at} is not a whitelisted system-state function`);
+    }
+    return none;
   }
-  if (pathType === 'NOVIEW' && CONSTANTS.has(operator) && text === operator && aspect === '') return [];
+  const configuration = CONFIGURATION_VALUES.exec(text)?.groups?.entity;
+  if (configuration) {
+    if (pathType !== 'FIELDVIEW' || aspect || operator !== '=') {
+      throw refuse(`${at} is not a whitelisted configuration function`);
+    }
+    return { ...none, configurations: [configuration] };
+  }
+  if (REFUSED_MARKERS.some((marker) => text.includes(marker))) {
+    throw refuse(`${at} uses a function, mapping, parameter or enumeration`);
+  }
+  if (pathType === 'NOVIEW' && CONSTANTS.has(operator) && text === operator && aspect === '') return none;
   const forms: Record<string, LeafForm> = { FIELDVIEW: 'own', NOVIEW: 'none', PATHVIEW: 'path' };
   const tokens = tokenize(text);
   const form = forms[pathType];
@@ -331,7 +405,59 @@ function checkLeaf(entity: string, runtime: Row, definition: Row, position: numb
     if (steps.length > MAX_PATH_STEPS) throw refuse(`${at} follows more than ${MAX_PATH_STEPS} associations`);
     if (steps.some((step) => !ARTIFACT_NAME.test(step))) throw refuse(`${at} names an invalid association`);
   }
-  return parsed.paths;
+  if (parsed.mapping && !ARTIFACT_NAME.test(parsed.mapping.name)) throw refuse(`${at} names an invalid mapping`);
+  return { ...none, paths: parsed.paths, mappings: parsed.mapping ? [parsed.mapping] : [] };
+}
+
+/**
+ * Resolve each PFCG mapping through its access policy to the one data source SAP reads it from.
+ * Refuses a mapping that is missing, ambiguous, bound to another authorization object, a scenario or
+ * a mapping view, or whose policy is newer than the runtime header.
+ */
+async function resolveMappings(
+  read: AccessControlRowReader,
+  mappings: Mapping[],
+  changedAt: string,
+): Promise<AccessControlPathTarget[]> {
+  const names = [...new Set(mappings.map((mapping) => mapping.name))];
+  if (names.length > MAX_MAPPINGS)
+    throw refuse(`access-control conditions use more than ${MAX_MAPPINGS} PFCG mappings`);
+  const rows = await selectIn(
+    read,
+    'ACMPFCGMAPPING',
+    ['NAME', 'PARENT_ID', 'PARENT_TYPE', 'AUTH_OBJECT', 'SACF_SCENARIO', 'MAPPING_VIEW_ENTITYNAME', 'DATASOURCE_NAME'],
+    'NAME',
+    names,
+  );
+  const policies = new Map<string, Row>();
+  for (const name of names) {
+    const matches = rows.filter((row) => artifact(row, 'NAME') === name);
+    if (matches.length !== 1) throw refuse(`PFCG mapping ${name} is ${matches.length ? 'ambiguous' : 'missing'}`);
+    const row = matches[0]!;
+    if (
+      value(row, 'PARENT_TYPE') !== 'AGGREGATE' ||
+      value(row, 'SACF_SCENARIO') ||
+      value(row, 'MAPPING_VIEW_ENTITYNAME') ||
+      mappings.some((mapping) => mapping.name === name && value(row, 'AUTH_OBJECT').toUpperCase() !== mapping.object)
+    ) {
+      throw refuse(`PFCG mapping ${name} is not a plain data-source mapping of its authorization object`);
+    }
+    policies.set(name, row);
+  }
+  const parents = [...new Set([...policies.values()].map((row) => runtimeId(row, 'PARENT_ID')))];
+  const created = new Map<string, string>();
+  for (const row of await selectIn(read, 'ACMAGGREGATE', ['ID', 'CREATED_AT'], 'ID', parents)) {
+    created.set(runtimeId(row, 'ID'), timestamp(row, 'CREATED_AT'));
+  }
+  const targets = new Map<string, AccessControlPathTarget>();
+  for (const [name, row] of policies) {
+    const createdAt = created.get(runtimeId(row, 'PARENT_ID'));
+    if (createdAt === undefined) throw refuse(`the access policy of PFCG mapping ${name} is missing`);
+    if (createdAt > changedAt) throw refuse('runtime header is older than a PFCG mapping policy');
+    const source = artifact(row, 'DATASOURCE_NAME');
+    if (!targets.has(source)) targets.set(source, { path: name, entity: source, origin: 'mapping' });
+  }
+  return [...targets.values()];
 }
 
 /**
@@ -472,7 +598,8 @@ async function contributingRoles(read: AccessControlRowReader, entity: string): 
 
 /**
  * Throw AccessControlRuntimeError unless the merged runtime condition of `entity` is current and
- * whitelisted. Returns the entities its association paths read; the caller must prove their lineage.
+ * whitelisted. Returns the entities its association paths, PFCG mappings and configuration functions
+ * read; the caller must prove their lineage.
  * Read failures propagate unchanged; the caller treats them as unresolved too.
  */
 export async function proveAccessControlRuntime(
@@ -554,15 +681,24 @@ export async function proveAccessControlRuntime(
     'COMP_OPER',
     'QUANTIFIER_CANON',
     'COND_CANON',
+    'COND_CANON_EXTUSE',
   ];
   for (const row of await selectIn(read, 'ACMACCONDITION', columns, 'ID', conditionIds)) {
     definitions.set(runtimeId(row, 'ID'), row);
   }
   const paths: string[][] = [];
+  const mappings: Mapping[] = [];
+  const configurations = new Set<string>();
   for (const leaf of leaves) {
     const definition = definitions.get(designs.get(runtimeId(leaf, 'DTCONDITION_ID'))!);
     if (!definition) throw refuse('a runtime leaf has no access condition');
-    paths.push(...checkLeaf(entity, leaf, definition, count(leaf, 'SEQUENCEPOS')));
+    const reads = checkLeaf(entity, leaf, definition, count(leaf, 'SEQUENCEPOS'));
+    paths.push(...reads.paths);
+    mappings.push(...reads.mappings);
+    for (const name of reads.configurations) configurations.add(name);
+  }
+  if (configurations.size > MAX_CONFIGURATIONS) {
+    throw refuse(`access-control conditions name more than ${MAX_CONFIGURATIONS} configuration entities`);
   }
 
   const roles = await contributingRoles(read, entity);
@@ -573,5 +709,13 @@ export async function proveAccessControlRuntime(
     if (timestamp(row, 'CREATED_AT') > changedAt) throw refuse('runtime header is older than a contributing role');
   }
   if (roles.some((role) => !found.has(role))) throw refuse('a contributing role is missing');
-  return paths.length > 0 ? resolvePaths(read, entity, paths) : [];
+  const targets = paths.length > 0 ? await resolvePaths(read, entity, paths) : [];
+  const sources = mappings.length > 0 ? await resolveMappings(read, mappings, changedAt) : [];
+  return [
+    ...targets,
+    ...sources.filter((source) => !targets.some((target) => target.entity === source.entity)),
+    ...[...configurations].map(
+      (entity): AccessControlPathTarget => ({ path: 'CUSTOM_CONFIGURATION_VALUES', entity, origin: 'configuration' }),
+    ),
+  ];
 }
