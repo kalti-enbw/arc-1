@@ -47,12 +47,16 @@ export const ALLOWED_TREE: AcmNode[] = [
   { path: 'NOVIEW', op: 'VOID', cond: 'VOID' },
 ];
 
-/** ACM runtime tables for `entity` with one current role and the given merged tree. */
-export function acmTables(entity: string, tree: AcmNode[] = ALLOWED_TREE): AcmTables {
+/**
+ * ACM runtime tables for `entity` with one current role and the given merged tree. Tables of several
+ * entities can be merged when each has its own `series` of runtime ids.
+ */
+export function acmTables(entity: string, tree: AcmNode[] = ALLOWED_TREE, series = 0): AcmTables {
+  const header = id('AC23', series * 1_000 + 1);
   const tables: AcmTables = {
     ACMRTHEADER: [
       {
-        ID: ACM_HEADER_ID,
+        ID: header,
         ACM_RESOURCE: entity,
         ACM_OPERATION: 'SELECT',
         MASKING_ELEMENT: '',
@@ -74,22 +78,23 @@ export function acmTables(entity: string, tree: AcmNode[] = ALLOWED_TREE): AcmTa
   };
   tree.forEach((node, index) => {
     const leaf = 'path' in node ? node : undefined;
+    const number = series * 1_000 + index + 1;
     tables.ACMRTCOND!.push({
-      RTHEADER_ID: ACM_HEADER_ID,
+      RTHEADER_ID: header,
       SEQUENCEPOS: `${index + 1} `,
       LOGIC_OPER: leaf ? '' : (node as { logic: string }).logic,
       ARITY: `${leaf ? 0 : (node as { arity: number }).arity} `,
       CONDITION_TYPE: leaf?.conditionType ?? '',
       QUANTIFIER: leaf?.quantifier ?? '',
-      DTCONDITION_ID: id('AC03', index + 1),
+      DTCONDITION_ID: id('AC03', number),
       COMP_OPER: leaf?.op.slice(0, 10) ?? '',
       ASPECT_TYPE: leaf?.aspect ?? '',
       ACCONDRTINH_ID: INITIAL,
     });
-    tables.ACMDTCONDITION!.push({ ID: id('AC03', index + 1), ACCONDITION: leaf ? id('AC06', index + 1) : INITIAL });
+    tables.ACMDTCONDITION!.push({ ID: id('AC03', number), ACCONDITION: leaf ? id('AC06', number) : INITIAL });
     if (!leaf) return;
     tables.ACMACCONDITION!.push({
-      ID: id('AC06', index + 1),
+      ID: id('AC06', number),
       ENTITY_ID: entity,
       PATH_TYPE: leaf.path,
       CONDITION_TYPE: leaf.conditionType ?? '',
