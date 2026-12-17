@@ -741,7 +741,7 @@ export class DataSourceBlocklistGuard {
   /**
    * Admit an access-controlled entry entity only when its merged runtime condition reads nothing but
    * its own elements, the session and the caller's authorizations. Any other outcome, including a
-   * blocked, missing (SAP_BASIS 750) or unreadable runtime table, keeps the access-control refusal.
+   * blocked, missing or unreadable runtime table, keeps the access-control refusal.
    */
   private async proveEntryAccessControl(graph: CdsDependencyNode): Promise<void> {
     const entity = graph.entityName;
