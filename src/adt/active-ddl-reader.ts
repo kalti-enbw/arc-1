@@ -1,5 +1,6 @@
 /**
- * Overlapping reads of active DDLS metadata and texts for one data-source policy decision.
+ * Overlapping reads of active DDLS metadata and texts, extension catalog rows and table replacements
+ * for one data-source policy decision.
  *
  * The policy judges the sources one by one in graph order, so the outcome and its reason do not depend
  * on which read ends first. Only the reads overlap, behind a small limit of their own and the
@@ -57,7 +58,7 @@ export class ActiveDdlReader {
   }
 
   /** A failure surfaces where the result is awaited; a result nobody awaits belongs to a refusal. */
-  private start<T>(read: () => Promise<T>): Promise<T> {
+  start<T>(read: () => Promise<T>): Promise<T> {
     const result = this.slots.run(() => {
       this.onRequest();
       return read();

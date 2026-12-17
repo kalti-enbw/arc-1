@@ -5,11 +5,12 @@ import { XMLParser } from 'fast-xml-parser';
 import { logger } from '../server/logger.js';
 import {
   type AccessControlPathTarget,
+  type AccessControlRowReader,
   AccessControlRuntimeError,
   proveAccessControlRuntime,
 } from './access-control-runtime.js';
 import { ActiveDdlReader, type ActiveDdlText } from './active-ddl-reader.js';
-import { CdsExtensionError, checkExtensionGrammar, readExtensions, skipAnnotations } from './cds-extension.js';
+import { CdsExtensionError, checkExtensionGrammar, ExtensionCatalog, skipAnnotations } from './cds-extension.js';
 import {
   asciiTrim,
   canonicalDataSourceName,
@@ -364,6 +365,7 @@ export class DataSourceBlocklistGuard {
   /** Access-control path targets and extension sources whose lineage passed in this request; never shared across requests. */
   private readonly provenPathTargets = new Set<string>();
   private readonly ddlReader: ActiveDdlReader;
+  private readonly extensionCatalog: ExtensionCatalog;
 
   constructor(
     private readonly blockedSources: string[],
@@ -372,6 +374,9 @@ export class DataSourceBlocklistGuard {
     this.ddlReader = new ActiveDdlReader(backend, () => {
       this.metadataRequests += 1;
     });
+    const readRows: AccessControlRowReader = (sql, maxRows) =>
+      this.ddlReader.start(() => backend.readAccessControlRows(sql, maxRows));
+    this.extensionCatalog = new ExtensionCatalog(readRows, blockedSources);
   }
 
   /**
@@ -535,10 +540,7 @@ export class DataSourceBlocklistGuard {
   private resolver(entry: boolean): DataSourcePolicyResolver {
     return {
       resolveDirectSource: (name) => this.resolveDirectSource(name),
-      readTableReplacement: (name) => {
-        this.metadataRequests += 1;
-        return this.backend.readTableReplacement(name);
-      },
+      readTableReplacement: (name) => this.ddlReader.start(() => this.backend.readTableReplacement(name)),
       readCdsDependencyGraph: (ddlSource) => this.readCdsDependencyGraph(ddlSource, entry),
     };
   }
@@ -680,7 +682,12 @@ export class DataSourceBlocklistGuard {
     // The visit below judges the sources one by one in graph order; only their reads overlap.
     const startReads = (node: CdsDependencyNode): void => {
       if ((CDS_VIEW_KINDS as readonly string[]).includes(node.kind) && node.ddlSource) {
-        this.ddlReader.readSource(node.ddlSource);
+        const source = node.ddlSource;
+        const reads = this.ddlReader.readSource(source);
+        // Only a hint to read ahead; the visit decides on the parsed metadata.
+        const readAhead = (xml: string) =>
+          xml.includes(EXTENDED_VIEW_REL) ? this.extensionCatalog.readExtensions(source) : undefined;
+        reads?.metadata.then(readAhead).catch(() => undefined);
       }
       for (const child of node.children) startReads(child);
     };
@@ -763,10 +770,6 @@ export class DataSourceBlocklistGuard {
   private async proveExtensions(base: string, graphSources: ReadonlySet<string>): Promise<void> {
     const refuse = (detail: string) =>
       new DataSourceLineageError(`active DDLS source ${base} has an extension outside the SQL graph: ${detail}`);
-    const blocked = new Set(this.blockedSources.map((name) => canonicalDataSourceName(name)));
-    if (INTERNAL_DATA_OPERATIONS.extension_lineage.sources.some((table) => blocked.has(table))) {
-      throw refuse('a table the extension proof reads is on the blocklist');
-    }
     const reason = (error: unknown) =>
       error instanceof CdsExtensionError || error instanceof AccessControlRuntimeError
         ? error.message
@@ -774,10 +777,7 @@ export class DataSourceBlocklistGuard {
     if (this.provingExtensions.has(base)) throw refuse('the extension lineage leads back to the view');
     this.provingExtensions.add(base);
     try {
-      const { kind, extensions, sources } = await readExtensions((sql, maxRows) => {
-        this.metadataRequests += 1;
-        return this.backend.readAccessControlRows(sql, maxRows);
-      }, base);
+      const { kind, extensions, sources } = await this.extensionCatalog.readExtensions(base);
       for (const source of sources) {
         if (graphSources.has(source)) continue;
         await this.proveSideSource(base, [base], source, `extension source ${source}`, refuse);
@@ -1294,7 +1294,7 @@ export async function enforceBlockedDataSources(
   }
   if (roots.length === 0) throw unresolved('UNKNOWN', [], 'no direct source was supplied');
 
-  const replacementCache = new Map<string, TableReplacement | PhysicalTableContainer | undefined>();
+  const replacementReads = new Map<string, ReturnType<DataSourcePolicyResolver['readTableReplacement']>>();
   const activeResolution = new Set<string>();
 
   const checkBlocked = (directSource: string, path: string[], aliases: string[]): void => {
@@ -1318,14 +1318,15 @@ export async function enforceBlockedDataSources(
     throw unresolved(roots[0]!, [roots[0]!], `request exceeds direct-source limit ${MAX_DIRECT_SOURCES}`);
   }
 
-  const replacementFor = async (table: string): Promise<TableReplacement | PhysicalTableContainer | undefined> => {
-    if (replacementCache.has(table)) return replacementCache.get(table);
-    if (replacementCache.size >= MAX_REPLACEMENT_SOURCES) {
-      throw new DataSourceLineageError(`replacement inspection exceeds source limit ${MAX_REPLACEMENT_SOURCES}`);
+  /** Start the read of one table, once per evaluation; undefined for a table beyond the limit. */
+  const startReplacement = (table: string) => {
+    let read = replacementReads.get(table);
+    if (!read && replacementReads.size < MAX_REPLACEMENT_SOURCES) {
+      read = resolver.readTableReplacement(table);
+      read.catch(() => undefined);
+      replacementReads.set(table, read);
     }
-    const replacement = await resolver.readTableReplacement(table);
-    replacementCache.set(table, replacement);
-    return replacement;
+    return read;
   };
 
   const replacementAt = async (
@@ -1337,7 +1338,11 @@ export async function enforceBlockedDataSources(
       for (const source of INTERNAL_DATA_OPERATIONS.replacement_lineage.sources) {
         checkBlocked(directSource, [...path, source], [source]);
       }
-      const lineage = await replacementFor(table);
+      const read = startReplacement(table);
+      if (!read) {
+        throw new DataSourceLineageError(`replacement inspection exceeds source limit ${MAX_REPLACEMENT_SOURCES}`);
+      }
+      const lineage = await read;
       if (lineage && 'container' in lineage) {
         // Blocking the pool/cluster blocks every logical table stored in it.
         checkBlocked(directSource, [...path, lineage.container], [lineage.container]);
@@ -1454,6 +1459,12 @@ export async function enforceBlockedDataSources(
       }
       for (const child of node.children) await expandReplacements(child, [...nodePath, child.name]);
     };
+    // The walk judges the tables one by one in graph order; only their reads overlap.
+    const startReads = (node: CdsDependencyNode): void => {
+      if (node.kind === 'TABLE') startReplacement(node.name);
+      for (const child of node.children) startReads(child);
+    };
+    if (!INTERNAL_DATA_OPERATIONS.replacement_lineage.sources.some((source) => blocked.has(source))) startReads(graph);
     await expandReplacements(graph, graphPath);
   };
 
