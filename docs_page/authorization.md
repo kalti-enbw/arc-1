@@ -139,8 +139,10 @@ With an active list, one logical request is decided exactly once:
 - every repository/entity/database alias of every node is compared against the list;
 - each CDS node needs active DDLS metadata and a complete source response declaring the entity named
   in the dependency graph. ARC-1 denies the request if this proof is missing, a function has unproven
-  data dependencies, or the view has an extension; an access control refuses only on the entry
-  entity the request reads directly;
+  data dependencies, or the view has an extension;
+- an access control counts only on the entry entity the request reads directly; it passes only when
+  its merged runtime condition is proven to read nothing but the entity's own elements (see
+  [Access-controlled entry entities](#access-controlled-entry-entities));
 - IN-list chunking does **not** re-decide: the union of all chunks is authorized once and the
   already-authorized statements are then executed.
 
@@ -190,9 +192,10 @@ While the list is active, these are refused rather than guessed at:
 - CDS association and column paths;
 - `SELECT SINGLE`, caller-supplied `INTO`/`APPENDING`, multiple statements, DML;
 - CDS table functions — live SAP does not expose their AMDP `USING` lineage in the graph;
-- CDS views whose entry entity has an access control — DCL conditions can read association targets
-  and aspect sources that the SQL dependency graph omits ([COMPAT-27](roadmap.md#compat-27)). SAP does
-  not evaluate the access controls of nested views, so those no longer refuse the request;
+- CDS views whose entry entity has an access control that reads another entity or configuration —
+  association paths, user-defined aspects, PFCG mappings and configuration functions read sources that the SQL
+  dependency graph omits ([COMPAT-27](roadmap.md#compat-27)). SAP does not evaluate the access
+  controls of nested views, so those do not refuse the request;
 - CDS views with active view extensions — the SQL graph does not prove all extension sources
   ([COMPAT-28](roadmap.md#compat-28));
 - SQL and CDS functions with known or unproven implicit data dependencies, including
@@ -215,6 +218,7 @@ the feature that needs it:
 | Blocked source | Affected feature | Behaviour |
 |---|---|---|
 | `DD02L` + `DDLDEPENDENCY` | Blocklist replacement lineage | Denied before catalog access; the policy cannot prove table lineage without both |
+| `ACMRTHEADER`, `ACMRTCOND`, `ACMDTCONDITION`, `ACMACCONDITION`, `ACMENTITYSTATUS`, `ACMDCLMETADATAEN`, `ACMDCLMETADATAIE`, `ACMDCLMETADATAIN` or `ACMROLE` | Blocklist access-control lineage | No runtime table is read; every [access-controlled entry entity](#access-controlled-entry-entities) is refused with `DATA_LINEAGE_UNRESOLVED` |
 | `TADIR` | `SAPSearch(tadir_lookup, source="db"\|"both")` | Denied; retry with `source="adt"` (which cannot see orphan/ghost TADIR rows) |
 | `SEOMETAREL` | `SAPNavigate(action="hierarchy")` | Denied; use `SAPRead(type="CLAS", include="definitions")` |
 | `SEOMETAREL` | Interface-implementer where-used augmentation | Returns native results **with an explicit incompleteness warning** |
@@ -225,6 +229,39 @@ the feature that needs it:
 | `SUAUTHVALTRC` + `TOBJ` | `SAPDiagnose(authorization_trace)` | Denied — both are required; positional values without decoded field names would be misleading |
 
 Optional enrichment always warns rather than silently returning less.
+
+### Access-controlled entry entities
+
+SAP merges every role of an entity, including inherited ones, into one runtime condition (SAP_BASIS
+816 and later, tables `ACMRTHEADER`, `ACMRTCOND`, `ACMDTCONDITION`, `ACMACCONDITION`). When the
+dependency graph marks the entry entity as access-controlled, ARC-1 reads that condition with fixed
+single-table queries under the caller identity and the data-preview gate, and admits the entity only
+when:
+
+- there is exactly one plain `SELECT` header without masking or error flag, and `ACMENTITYSTATUS` is
+  active;
+- every inner node is `AND`, `OR`, `NOT` or `IF`;
+- every leaf compares an element of the entity itself with a literal, a number, `$session.user`,
+  `$session.system_date`, `$session.user_timezone`, `$session.user_date`, `aspect user` or
+  `aspect pfcg_auth( … )` without mapping; or checks only the caller's authorization
+  (`( ) = aspect pfcg_auth( … )`); or is `true`, `false` or `void`. The authorization object of
+  `aspect pfcg_auth` may name an SACF scenario (`object in scenario name`), which only switches the
+  caller's authorization check;
+- a leaf may instead test `toggle_runtime_state( name => … )`, `switch_runtime_state( name => … )`,
+  `sacf_check_in_use( name => … [, object => …] )` or `optional_element_exists( name => … )` with
+  `is [not] initial`. SAP evaluates these from the switch, toggle and SACF state of the system or
+  from the entity's own metadata before the statement runs; they add no source to it;
+- the header is not older than any contributing role, found through the entity's roles and their
+  inheritance (`ACMDCLMETADATAEN`/`IE`/`IN`, `ACMROLE`, UTC timestamps, no tolerance).
+
+Anything else keeps the refusal: association paths, user-defined aspects, PFCG mappings, other
+DCL functions such as `custom_configuration_values` or the context-node functions, `all`/`exists`
+quantifiers, `$parameters`, enumeration constants,
+runtime inheritance, hierarchy and exception operators, switchable roles, an inheritance cycle or
+more than 10 inheritance levels, and any unknown value or shape. A missing, stale or unreadable
+runtime condition refuses as before, as does a system without these tables. The graph's SQL sources
+are still checked against the list as for any view. Each access-controlled entry entity adds at least
+nine fixed reads to the decision.
 
 ### Cost, and what this is not
 
@@ -272,12 +309,13 @@ plugin can read a blocked source. Object source, dumps and traces are likewise o
 Do not enable untrusted plugins if you need this to be a complete data boundary.
 
 This does not replace CDS DCL. SAP evaluates access control at the entity used as the SQL entry
-point, not inherited from wrapped entities. A view whose entry entity has an access control is
-refused while the list is active because its predicate sources are not proven by this policy; an
-access control on a nested view is not evaluated by SAP and does not refuse the request. The
-blocklist also does not remediate **SAP Note 3772411**: a default-off feature fixes nothing, and
-`SAP_ALLOW_WRITES=false` does not neutralize a database-side mutation reached through a vulnerable
-SQL Console host expression. Patch or apply SAP's workaround independently.
+point, not inherited from wrapped entities. A view whose entry entity has an access control passes
+only when its merged condition reads nothing but the entity's own elements, the session and the
+caller's authorizations; an access control on a nested view is not evaluated by SAP and does not
+refuse the request. The blocklist also does not remediate **SAP Note 3772411**: a default-off
+feature fixes nothing, and `SAP_ALLOW_WRITES=false` does not neutralize a database-side mutation
+reached through a vulnerable SQL Console host expression. Patch or apply SAP's workaround
+independently.
 
 The SAP dependency graph can omit implicit customizing-table reads. Direct SQL permits only a
 reviewed subset of table-independent scalar functions; active CDS sources are screened for the

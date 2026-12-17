@@ -1549,8 +1549,9 @@ Gotchas worth knowing before changing anything here:
   `RELATED_OBJECTS_TREE → RELATED_OBJECTS_ENTRY → DCLS_OBJECT_LIST → DCLS/DL` chain is auxiliary and is
   validated then dropped from SQL lineage. Live 816 lists every access-controlled DDLS of the graph
   in one tree under the root; an entry naming a descendant's proven DDLS belongs to that node, any
-  other entry to the root. Only an access-controlled root refuses the query, because SAP evaluates
-  only the entry entity's DCL (ABENCDS_ACCESS_CONTROL) and its predicate sources are not proven.
+  other entry to the root. Only an access-controlled root matters, because SAP evaluates only the
+  entry entity's DCL (ABENCDS_ACCESS_CONTROL); it refuses unless `src/adt/access-control-runtime.ts`
+  proves its merged runtime condition.
   Match exact `TYPE` values and exact nesting — never a name *containing* "RELATED"/"DCLS", or an
   auxiliary-looking subtree could hide a real source. A released view like
   `I_BUSINESSPARTNER` has this branch, and `HAS_DCL=X` means `AC_STATE` is not the only DCL signal.
@@ -1571,6 +1572,14 @@ Gotchas worth knowing before changing anything here:
   extended views, an access-controlled root, implicit-dependency function names and unreviewed
   function calls. Direct SQL accepts only reviewed table-independent scalar functions. Count active DDLS
   GETs in the per-decision metadata budget; never cache across decisions.
+- **The merged ACM runtime condition is the only DCL proof.** Read it with fixed single-table
+  `buildTableQuerySql` statements (no JOIN; IDs come from the previous step) behind
+  `checkOperation(Query)` and the ACM entries of the internal-operation registry. Whitelist positive
+  forms only: `PATH_TYPE` alone is not enough, because user-defined aspects, `pfcg_mapping`,
+  functions (`=>`), `ALL` and runtime inheritance also carry `FIELDVIEW`/`NOVIEW`. Compare
+  `ACMRTHEADER.CHANGED_AT` with `ACMROLE.CREATED_AT` (both UTC); `DCLACTIVE_*` is local time. Value
+  shapes (32-hex RAW16, blank-padded INT4, `YYYYMMDDhhmmss.fffffff`) are from live 816 TABLE_QUERY;
+  `tests/helpers/acm-runtime.ts` mirrors them. Memoize only per guard, never across requests.
 - **Fixtures are real captures.** `tests/fixtures/xml/cds-dependency-graph-*.xml` came from live 750 /
   758 and the sanitized 816 graph supplied in #912; provenance is in the linked research.
   Do not hand-write graph XML for kind decisions.

@@ -31,6 +31,7 @@ function backend() {
   return {
     searchObject: vi.fn(async (name: string) => search(name)),
     readTableReplacement: vi.fn(async () => undefined),
+    readAccessControlRows: vi.fn(async () => ({ columns: [], rows: [] })),
     dependencyGraphAccept: () => undefined,
     readDependencyGraph: vi.fn(async (path: string) => {
       if (path.includes('ddlsourceName=ZTABLE_ENTITY')) throw unsupported();

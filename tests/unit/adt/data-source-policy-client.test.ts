@@ -3,6 +3,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { AdtApiError } from '../../../src/adt/errors.js';
 import { unrestrictedSafetyConfig } from '../../../src/adt/safety.js';
 import { logger } from '../../../src/server/logger.js';
+import { type AcmTables, ALLOWED_TREE, acmPreviewXml, acmQuery, acmTables } from '../../helpers/acm-runtime.js';
 import { mockResponse } from '../../helpers/mock-fetch.js';
 
 const mockFetch = vi.fn();
@@ -32,7 +33,8 @@ const calls = [
   ['TABLE_CONTENTS', (c: InstanceType<typeof AdtClient>) => c.getTableContents('SCARR')],
 ] as const;
 const posts = () => mockFetch.mock.calls.filter(([, opts]) => opts.method === 'POST');
-const appPosts = () => posts().filter(([, opts]) => !String(opts.body).includes('FROM DD02L AS d'));
+const appPosts = () => posts().filter(([, opts]) => !/FROM (DD02L AS d|ACM)/.test(String(opts.body)));
+const acmPosts = () => posts().filter(([, opts]) => /^SELECT .* FROM ACM/s.test(String(opts.body)));
 function client(blockedDataSources = ['USR02'], maxDataPreviewResponseBytes = 2 * 1024 * 1024) {
   const c = new AdtClient({
     baseUrl: 'http://sap:8000',
@@ -601,7 +603,7 @@ describe('entry-level CDS access control through the real client', () => {
     ['/ARC/DEMO_MANAGED_ROOT_PROJ', namespaced, ['%2farc%2fdemo_managed_root_was'], 'DEMO_TAB_ROOT_3'],
   ] as const;
 
-  function dclClient(root: string, graphXml: string, blocked: string[]) {
+  function dclClient(root: string, graphXml: string, blocked: string[], acm: AcmTables = {}, acmStatus = 200) {
     const c = client(blocked);
     vi.spyOn(c, 'searchObject').mockResolvedValue([
       {
@@ -617,6 +619,9 @@ describe('entry-level CDS access control through the real client', () => {
     mockFetch.mockImplementation(async (url: string, opts: RequestInit) => {
       const path = String(url);
       if (path.includes('/graphdata')) return mockResponse(200, graphXml);
+      if (/^SELECT .* FROM ACM/s.test(String(opts.body))) {
+        return mockResponse(acmStatus, acmPreviewXml(acmQuery(acm, String(opts.body))));
+      }
       if (!path.includes('/source/main')) return fallback(url, opts);
       const name = decodeURIComponent(new URL(path).pathname.split('/').at(-3)!).toUpperCase();
       return mockResponse(200, `define view entity ${name} as select from SPFLI { key carrid }`);
@@ -640,7 +645,104 @@ describe('entry-level CDS access control through the real client', () => {
       reason: expect.stringContaining('access-control predicate lineage of the entry entity'),
     });
     await expect(c.getTableContents(root, 1)).rejects.toMatchObject({ code: 'DATA_LINEAGE_UNRESOLVED' });
-    expect(posts()).toHaveLength(0);
+    expect(appPosts()).toHaveLength(0);
+  });
+
+  // The root's merged ACM runtime condition decides; the tree helper mirrors the live 816 table shapes.
+  const own = (root: string, xml: string, nested: readonly string[]) =>
+    withDcl(xml, [...nested, encodeURIComponent(root.toLowerCase())]);
+
+  it.each(shapes)('allows %s when its entry access control reads only own elements', async (root, xml, nested) => {
+    const c = dclClient(root, own(root, xml, nested), ['USR02'], acmTables(root));
+    await expect(c.runQuery(`SELECT * FROM ${root}`, 1)).resolves.toBeDefined();
+    expect(appPosts()).toHaveLength(1);
+    expect(acmPosts()).toHaveLength(9);
+    for (const [, opts] of acmPosts()) expect(String(opts.body)).not.toMatch(/JOIN|~/);
+    expect(acmPosts()[0]?.[1].body).toBe(
+      `SELECT ID, ACM_OPERATION, MASKING_ELEMENT, FUNCTIONAL_GRANT, ERRONEOUS_DCL_EXISTS, CHANGED_AT FROM ACMRTHEADER WHERE ACM_RESOURCE = '${root}'`,
+    );
+  });
+
+  it.each(shapes)(
+    'still denies a blocked table under a whitelisted entry condition in %s',
+    async (root, xml, nested, table) => {
+      const c = dclClient(root, own(root, xml, nested), [table], acmTables(root));
+      await expect(c.runQuery(`SELECT * FROM ${root}`, 1)).rejects.toMatchObject({ code: 'DATA_SOURCE_BLOCKED' });
+      expect(posts()).toHaveLength(0);
+    },
+  );
+
+  it('refuses an association path in the entry condition before any data POST', async () => {
+    const [root, xml, nested] = shapes[0];
+    const path = {
+      path: 'PATHVIEW',
+      aspect: 'PFCG_AUTH',
+      op: '?=',
+      cond: '( _SUPPLIER.AUTHGROUP ) ?= ASPECT PFCG_AUTH( F_X, BRGRU )',
+    };
+    const c = dclClient(
+      root,
+      own(root, xml, nested),
+      ['USR02'],
+      acmTables(root, [{ logic: 'OR', arity: 2 }, ALLOWED_TREE[1]!, path]),
+    );
+    await expect(c.runQuery(`SELECT * FROM ${root}`, 1)).rejects.toMatchObject({
+      code: 'DATA_LINEAGE_UNRESOLVED',
+      reason: expect.stringContaining('leaf 3 follows an association path'),
+    });
+    expect(appPosts()).toHaveLength(0);
+  });
+
+  // pfcg_auth only checks the caller's own authorizations; blocking the user master does not block it.
+  it.each(['USR04', 'UST12'])('allows a pfcg_auth entry condition while %s is blocked', async (table) => {
+    const [root, xml, nested] = shapes[0];
+    const c = dclClient(root, own(root, xml, nested), [table], acmTables(root));
+    await expect(c.runQuery(`SELECT * FROM ${root}`, 1)).resolves.toBeDefined();
+    expect(appPosts()).toHaveLength(1);
+  });
+
+  it('falls back to the refusal when SAP has no ACM runtime tables', async () => {
+    const [root, xml, nested] = shapes[0];
+    const c = dclClient(root, own(root, xml, nested), ['USR02'], acmTables(root), 400);
+    await expect(c.getTableContents(root, 1)).rejects.toMatchObject({
+      code: 'DATA_LINEAGE_UNRESOLVED',
+      reason: expect.stringContaining('HTTP 400'),
+    });
+    expect(acmPosts()).toHaveLength(1);
+    expect(appPosts()).toHaveLength(0);
+  });
+
+  it.each([
+    'ACMRTHEADER',
+    'ACMRTCOND',
+    'ACMDTCONDITION',
+    'ACMACCONDITION',
+    'ACMENTITYSTATUS',
+    'ACMDCLMETADATAEN',
+    'ACMDCLMETADATAIE',
+    'ACMDCLMETADATAIN',
+    'ACMROLE',
+  ])('falls back without reading ACM when %s is blocked', async (blocked) => {
+    const [root, xml, nested] = shapes[0];
+    const c = dclClient(root, own(root, xml, nested), [blocked], acmTables(root));
+    await expect(c.runQuery(`SELECT * FROM ${root}`, 1)).rejects.toMatchObject({
+      code: 'DATA_LINEAGE_UNRESOLVED',
+      reason: expect.stringContaining('runtime table is on the blocklist'),
+    });
+    expect(acmPosts()).toHaveLength(0);
+  });
+
+  it('reads ACM only behind the data-preview gate and never caches across requests', async () => {
+    const [root, xml, nested] = shapes[0];
+    const c = dclClient(root, own(root, xml, nested), ['USR02'], acmTables(root));
+    await c.runQuery(`SELECT * FROM ${root}`, 1);
+    await c.runQuery(`SELECT * FROM ${root}`, 1);
+    expect(acmPosts()).toHaveLength(18);
+    mockFetch.mockClear();
+    (c as unknown as { safety: { allowDataPreview: boolean } }).safety.allowDataPreview = false;
+    await expect(c.runQuery(`SELECT * FROM ${root}`, 1)).rejects.toMatchObject({ code: 'DATA_LINEAGE_UNRESOLVED' });
+    expect(acmPosts()).toHaveLength(0);
+    expect(appPosts()).toHaveLength(0);
   });
 
   it.each(shapes)(

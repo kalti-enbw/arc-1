@@ -2,6 +2,7 @@ import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
 
+import { proveAccessControlRuntime } from '../../../src/adt/access-control-runtime.js';
 import {
   DataSourceBlocklistGuard,
   type DataSourcePolicyResolver,
@@ -10,6 +11,15 @@ import {
   parseTableReplacement,
 } from '../../../src/adt/data-source-policy.js';
 import { AdtApiError } from '../../../src/adt/errors.js';
+import {
+  ACM_CHANGED_AT,
+  ACM_ROLE_CREATED_AT,
+  type AcmNode,
+  type AcmTables,
+  ALLOWED_TREE,
+  acmQuery,
+  acmTables,
+} from '../../helpers/acm-runtime.js';
 
 const fixturesDir = join(import.meta.dirname, '../../fixtures/xml');
 const loadFixture = (name: string) => readFileSync(join(fixturesDir, name), 'utf8');
@@ -27,6 +37,7 @@ describe('repository search identity', () => {
   const backend = (objectName: string) => ({
     searchObject: vi.fn(async () => [{ objectName, objectType: 'TABL/DT', uri: '/sap/bc/adt/ddic/tables/scarr' }]),
     readTableReplacement: vi.fn(async () => undefined),
+    readAccessControlRows: vi.fn(async () => ({ columns: [], rows: [] })),
     dependencyGraphAccept: () => undefined,
     readDependencyGraph: vi.fn(async () => ''),
     readActiveDdlMetadata: vi.fn(async () => ''),
@@ -499,5 +510,303 @@ describe('enforceBlockedDataSources', () => {
       code: 'DATA_LINEAGE_UNRESOLVED',
     });
     expect(r.resolveDirectSource).not.toHaveBeenCalled();
+  });
+});
+
+describe('merged access-control runtime condition of an entry entity', () => {
+  const E = 'ZARC1_ACM_ENTITY';
+  const prove = (tables: AcmTables) => {
+    const statements: string[] = [];
+    const run = proveAccessControlRuntime(E, async (sql) => {
+      statements.push(sql);
+      return acmQuery(tables, sql);
+    });
+    return { run, statements };
+  };
+  const refusal = (tables: AcmTables, reason: RegExp) =>
+    expect(prove(tables).run).rejects.toThrow(
+      expect.objectContaining({ name: 'AccessControlRuntimeError', message: expect.stringMatching(reason) }),
+    );
+  const withLeaf = (leaf: AcmNode) => acmTables(E, [{ logic: 'OR', arity: 2 }, ALLOWED_TREE[1]!, leaf]);
+
+  it('allows every whitelisted node and leaf form through fixed single-table reads', async () => {
+    const { run, statements } = prove(acmTables(E));
+    await expect(run).resolves.toBeUndefined();
+    expect(statements.map((sql) => sql.match(/FROM (\S+)/)?.[1])).toEqual([
+      'ACMRTHEADER',
+      'ACMENTITYSTATUS',
+      'ACMRTCOND',
+      'ACMDTCONDITION',
+      'ACMACCONDITION',
+      'ACMDCLMETADATAEN',
+      'ACMDCLMETADATAIE',
+      'ACMDCLMETADATAIN',
+      'ACMROLE',
+    ]);
+    for (const sql of statements) expect(sql).not.toMatch(/JOIN|ORDER BY|~/);
+  });
+
+  it('matches negated operators against the ten characters SAP stores', async () => {
+    const tree: AcmNode[] = [
+      { logic: 'AND', arity: 3 },
+      { path: 'FIELDVIEW', op: 'IS NOT INITIAL', cond: 'COMPANYCODE IS NOT INITIAL' },
+      { path: 'FIELDVIEW', op: 'IS NOT NULL', cond: 'ADDRESSID IS NOT NULL' },
+      { path: 'FIELDVIEW', op: 'NOT BETWEEN', cond: 'AMOUNT NOT BETWEEN 20 AND 300' },
+    ];
+    const tables = acmTables(E, tree);
+    expect(tables.ACMACCONDITION!.map((row) => row.COMP_OPER)).toEqual(['IS NOT INI', 'IS NOT NUL', 'NOT BETWEE']);
+    await expect(prove(tables).run).resolves.toBeUndefined();
+  });
+
+  it.each([
+    ['a toggle state', 'TOGGLE_RUNTIME_STATE( NAME => BUPA_DATA_CONTROLLER ) IS NOT INITIAL', 'IS NOT INITIAL'],
+    ['a switch state', 'SWITCH_RUNTIME_STATE( NAME => EPPM_ENTERPRISE_PROJECT_AUTH ) IS INITIAL', 'IS INITIAL'],
+    ['an SACF check', 'SACF_CHECK_IN_USE( NAME => SIT2_TYPE, OBJECT => S_SITNTYPE ) IS NOT INITIAL', 'IS NOT INITIAL'],
+    ['an optional element', 'OPTIONAL_ELEMENT_EXISTS( NAME => _TOSELFOPTIONALFALSE ) IS NOT INITIAL', 'IS NOT INITIAL'],
+  ] as const)('admits %s, which SAP evaluates from the system state', async (_, cond, op) => {
+    await expect(prove(withLeaf({ path: 'FIELDVIEW', op, cond })).run).resolves.toBeUndefined();
+  });
+
+  it.each([
+    [
+      'an own element',
+      'FIELDVIEW',
+      "( ABAPLANGUAGEVERSION ) = ASPECT PFCG_AUTH( S_ABPLNGVS IN SCENARIO ABAP_LANGUAGE_VERSION, ABP_LNG_VS, ACTVT = '03' )",
+      '=',
+    ],
+    ['the caller only', 'NOVIEW', "( ) = ASPECT PFCG_AUTH( B_BUPA_CRS IN SCENARIO FSBP_RATINGS, ACTVT = '03' )", '='],
+    [
+      'a quoted scenario name',
+      'FIELDVIEW',
+      "( WAREHOUSE ) = ASPECT PFCG_AUTH( S_X IN SCENARIO '/SCWM/WHSE_ACTIVITY_CHECK', LGNUM, ACTVT = 'F4' )",
+      '=',
+    ],
+    [
+      'a date range',
+      'FIELDVIEW',
+      "( BILLINGDOCUMENTDATE ) ?= ASPECT PFCG_AUTH( S_BRWS_TIM IN SCENARIO EXTERNAL_AUDIT, DATE, DOBJ = '/SAIS/ACC_DOC' )",
+      '?=',
+    ],
+  ] as const)('admits an SACF scenario on %s', async (_, path, cond, op) => {
+    await expect(prove(withLeaf({ path, aspect: 'PFCG_AUTH', op, cond })).run).resolves.toBeUndefined();
+  });
+
+  it('admits an element whose name contains SCENARIO', async () => {
+    const leaf: AcmNode = { path: 'FIELDVIEW', op: '=', cond: "VALIDATIONSCENARIOID = 'FINCS'" };
+    await expect(prove(withLeaf(leaf)).run).resolves.toBeUndefined();
+  });
+
+  it.each([
+    [
+      'an association path',
+      "( _SUPPLIER.AUTHORIZATIONGROUP ) ?= ASPECT PFCG_AUTH( F_BKPF_BEK, BRGRU, ACTVT = '03' )",
+      { path: 'PATHVIEW', aspect: 'PFCG_AUTH', op: '?=' },
+      /association path/,
+    ],
+    [
+      'a user-defined aspect',
+      '( RESPONSIBLE ) = ASPECT USER_BUSINESS_PARTNER_NUMBER',
+      { aspect: 'GENERIC' },
+      /user-defined aspect/,
+    ],
+    [
+      'a PFCG mapping',
+      "( { PARTNER } ) = ASPECT PFCG_AUTH( B_BUP_DCPD, PFCG_MAPPING = I_BPAUTH, ACTVT = '03' )",
+      { aspect: 'PFCG_AUTH' },
+      /mapping/,
+    ],
+    [
+      'a DCL function',
+      "CUSTOM_CONFIGURATION_VALUES( ENTITY => I_CONFIG, FIELD => VALUE, QUANTIFIER => EXISTS ) = 'X'",
+      {},
+      /function/,
+    ],
+    [
+      'a system-state function with an object it does not take',
+      'TOGGLE_RUNTIME_STATE( NAME => BUPA_CHECK, OBJECT => S_X ) IS NOT INITIAL',
+      { op: 'IS NOT INITIAL' },
+      /system-state function/,
+    ],
+    [
+      'a system-state function off an own element',
+      'TOGGLE_RUNTIME_STATE( NAME => BUPA_CHECK ) IS NOT INITIAL',
+      { path: 'NOVIEW', op: 'IS NOT INITIAL' },
+      /system-state function/,
+    ],
+    [
+      'a system-state function whose operator differs from the text',
+      'SWITCH_RUNTIME_STATE( NAME => EPPM_AUTH ) IS INITIAL',
+      { op: 'IS NOT INITIAL' },
+      /system-state function/,
+    ],
+    [
+      'a system-state function compared with a literal',
+      "TOGGLE_RUNTIME_STATE( NAME => BUPA_CHECK ) = 'X'",
+      {},
+      /function/,
+    ],
+    [
+      'a context-node function',
+      'CONTEXT_NODE_EXISTS( NAME => SOME_NODE ) IS NOT INITIAL',
+      { op: 'IS NOT INITIAL' },
+      /function/,
+    ],
+    [
+      'a parameter',
+      "( $PARAMETERS.P_AREA ) = ASPECT PFCG_AUTH( K_CSKS_SET, KOKRS, ACTVT = '03' )",
+      { aspect: 'PFCG_AUTH' },
+      /parameter/,
+    ],
+    [
+      'a scenario clause without a scenario',
+      '( BUKRS ) = ASPECT PFCG_AUTH( F_X IN SCENARIO, BUKRS )',
+      { aspect: 'PFCG_AUTH' },
+      /not a whitelisted/,
+    ],
+    [
+      'IN without SCENARIO',
+      '( BUKRS ) = ASPECT PFCG_AUTH( F_X IN S_Y, BUKRS )',
+      { aspect: 'PFCG_AUTH' },
+      /not a whitelisted/,
+    ],
+    [
+      'a scenario together with a PFCG mapping',
+      "( { PARTNER } ) = ASPECT PFCG_AUTH( B_X IN SCENARIO S_Y, PFCG_MAPPING = I_BPAUTH, ACTVT = '03' )",
+      { aspect: 'PFCG_AUTH' },
+      /mapping/,
+    ],
+    ['an enumeration constant', 'STATUS = #ZSTATUS.#ACTIVE', {}, /enumeration/],
+    [
+      'a quantifier on an own element',
+      "ALL ( CATEGORY ) = ASPECT PFCG_AUTH( M_X, CAT, ACTVT = '03' )",
+      { aspect: 'PFCG_AUTH', quantifier: 'ALL' },
+      /quantifier/,
+    ],
+    [
+      'runtime inheritance',
+      'INHERITING RUNTIME BEHAVIOR OF ENTITY I_SOURCE APPLYING AUTOMAPPING',
+      { path: 'NOVIEW', op: '', conditionType: 'RT_INHERIT' },
+      /inherits runtime/,
+    ],
+    ['THROW', 'THROW', { path: 'NOVIEW', op: 'THROW' }, /not a whitelisted/],
+    ['an element compared with another element', 'CREATEDBY = CHANGEDBY', {}, /not a whitelisted/],
+    ['a bypass clause', "COUNTRY BYPASS WHEN IS INITIAL LIKE 'D%'", { op: 'LIKE' }, /not a whitelisted/],
+    ['an unlisted session variable', 'CLIENT = $SESSION.CLIENT', {}, /not a whitelisted/],
+    [
+      'the session user as authorization field',
+      '( $SESSION.USER ) = ASPECT PFCG_AUTH( S_DEMO, ORGID )',
+      { aspect: 'PFCG_AUTH' },
+      /not a whitelisted/,
+    ],
+    ['an unknown path type', "A = 'X'", { path: 'MASKVIEW' }, /not a whitelisted/],
+    ['an unknown aspect type', "A = 'X'", { aspect: 'ORG' }, /not a whitelisted/],
+    ['an operator that differs from the condition text', "A = 'X'", { op: '<>' }, /not a whitelisted/],
+    ['a constant with unexpected text', '1 = 1', { path: 'NOVIEW', op: 'TRUE' }, /not a whitelisted/],
+  ] as const)('refuses %s', async (_, cond, shape, reason) => {
+    await refusal(withLeaf({ path: 'FIELDVIEW', op: '=', ...shape, cond }), reason);
+  });
+
+  it.each([
+    ['a hierarchy operator', [{ logic: 'HLI', arity: 1 }, ALLOWED_TREE[1]!], /logical operator/],
+    ['a TRY operator', [{ logic: 'TRY', arity: 1 }, ALLOWED_TREE[1]!], /logical operator/],
+    ['IF with two operands', [{ logic: 'IF', arity: 2 }, ALLOWED_TREE[1]!, ALLOWED_TREE[3]!], /logical operator/],
+    ['NOT with two operands', [{ logic: 'NOT', arity: 2 }, ALLOWED_TREE[1]!, ALLOWED_TREE[3]!], /logical operator/],
+    ['an operand count above the rows', [{ logic: 'AND', arity: 3 }, ALLOWED_TREE[1]!, ALLOWED_TREE[3]!], /incomplete/],
+    ['two roots', [ALLOWED_TREE[1]!, ALLOWED_TREE[3]!], /more than one root/],
+  ] as const)('refuses a tree with %s', async (_, tree, reason) => {
+    await refusal(acmTables(E, [...tree]), reason);
+  });
+
+  it.each([
+    ['a logical node with a quantifier', (t: AcmTables) => (t.ACMRTCOND![0]!.QUANTIFIER = 'ALL'), /leaf metadata/],
+    ['a repeated position', (t: AcmTables) => (t.ACMRTCOND![2]!.SEQUENCEPOS = '2 '), /repeats a position/],
+    [
+      'a logical operator without operands',
+      (t: AcmTables) => (t.ACMRTCOND![1]!.LOGIC_OPER = 'AND'),
+      /without operands/,
+    ],
+    ['a leaf without design-time condition', (t: AcmTables) => t.ACMDTCONDITION!.splice(1, 1), /design-time/],
+    ['a leaf without access condition', (t: AcmTables) => t.ACMACCONDITION!.splice(0, 1), /no access condition/],
+    ['a leaf of another entity', (t: AcmTables) => (t.ACMACCONDITION![0]!.ENTITY_ID = 'I_OTHER'), /another entity/],
+    ['runtime metadata that differs', (t: AcmTables) => (t.ACMRTCOND![1]!.ASPECT_TYPE = ''), /inconsistent/],
+    [
+      'a runtime inheritance link on a leaf',
+      (t: AcmTables) => (t.ACMRTCOND![1]!.ACCONDRTINH_ID = 'AC'.padEnd(32, '1')),
+      /inherits runtime/,
+    ],
+    ['a missing header', (t: AcmTables) => (t.ACMRTHEADER = []), /header is missing/],
+    ['two headers', (t: AcmTables) => t.ACMRTHEADER!.push({ ...t.ACMRTHEADER![0]! }), /ambiguous/],
+    ['a masking header', (t: AcmTables) => (t.ACMRTHEADER![0]!.MASKING_ELEMENT = 'IBAN'), /plain SELECT/],
+    ['an erroneous access control', (t: AcmTables) => (t.ACMRTHEADER![0]!.ERRONEOUS_DCL_EXISTS = 'X'), /plain SELECT/],
+    ['another operation', (t: AcmTables) => (t.ACMRTHEADER![0]!.ACM_OPERATION = 'UPDATE'), /plain SELECT/],
+    [
+      'a functional grant without conditions',
+      (t: AcmTables) => {
+        t.ACMRTHEADER![0]!.FUNCTIONAL_GRANT = 'X';
+        t.ACMRTCOND = [];
+      },
+      /no condition rows/,
+    ],
+    ['an unreadable timestamp', (t: AcmTables) => (t.ACMRTHEADER![0]!.CHANGED_AT = '0 '), /UTC timestamp/],
+    ['an inactive entity status', (t: AcmTables) => (t.ACMENTITYSTATUS![0]!.STATUS = '1 '), /status/],
+    ['an unexpected name-table status', (t: AcmTables) => (t.ACMENTITYSTATUS![0]!.NAMETAB_STATUS = '10 '), /status/],
+    ['a missing entity status', (t: AcmTables) => (t.ACMENTITYSTATUS = []), /status/],
+    ['a newer own role', (t: AcmTables) => (t.ACMROLE![0]!.CREATED_AT = '20230324070447.4863521 '), /older than/],
+    ['a switchable role', (t: AcmTables) => (t.ACMROLE![0]!.SWITCHABLE = 'X'), /switchable/],
+    ['a missing role', (t: AcmTables) => (t.ACMROLE = []), /role is missing/],
+    ['no role on the entity', (t: AcmTables) => (t.ACMDCLMETADATAEN = []), /no access-control role/],
+  ] as Array<[string, (t: AcmTables) => unknown, RegExp]>)('refuses %s', async (_, change, reason) => {
+    const tables = acmTables(E);
+    change(tables);
+    await refusal(tables, reason);
+  });
+
+  it('accepts a header generated in the same instant as its role', async () => {
+    const tables = acmTables(E);
+    tables.ACMROLE![0]!.CREATED_AT = ACM_CHANGED_AT;
+    await expect(prove(tables).run).resolves.toBeUndefined();
+  });
+
+  const inherit = (tables: AcmTables, child: string, parent: string, via: 'entity' | 'role', createdAt: string) => {
+    if (via === 'entity') {
+      tables.ACMDCLMETADATAIE!.push({ ARTIFACTNAME: child, INHERIT_FROM_ENTITYNAME: parent });
+      tables.ACMDCLMETADATAEN!.push({ ARTIFACTNAME: parent, ENTITY_ID: parent });
+    } else {
+      tables.ACMDCLMETADATAIN!.push({ ARTIFACTNAME: child, INHERIT_FROM_ROLENAME: parent });
+    }
+    tables.ACMROLE!.push({ NAME: parent, SWITCHABLE: '', CREATED_AT: createdAt });
+  };
+
+  it.each(['entity', 'role'] as const)('follows %s inheritance and checks every inherited role', async (via) => {
+    const current = acmTables(E);
+    inherit(current, E, 'I_PARENT', via, '20230324070000.0000000 ');
+    inherit(current, 'I_PARENT', 'I_GRANDPARENT', via, '20230324060000.0000000 ');
+    await expect(prove(current).run).resolves.toBeUndefined();
+    const stale = acmTables(E);
+    inherit(stale, E, 'I_PARENT', via, '20230324070000.0000000 ');
+    inherit(stale, 'I_PARENT', 'I_GRANDPARENT', via, '20230324073500.0000000 ');
+    await refusal(stale, /older than a contributing role/);
+  });
+
+  it('refuses an inheritance cycle and an inheritance chain beyond the depth limit', async () => {
+    const cycle = acmTables(E);
+    inherit(cycle, E, 'I_PARENT', 'entity', ACM_ROLE_CREATED_AT);
+    cycle.ACMDCLMETADATAIE!.push({ ARTIFACTNAME: 'I_PARENT', INHERIT_FROM_ENTITYNAME: E });
+    await refusal(cycle, /cycle/);
+    const deep = acmTables(E);
+    for (let level = 0; level < 11; level += 1) {
+      inherit(deep, level === 0 ? E : `I_LEVEL_${level - 1}`, `I_LEVEL_${level}`, 'role', ACM_ROLE_CREATED_AT);
+    }
+    await refusal(deep, /exceeds depth/);
+  });
+
+  it('refuses a truncated or incomplete read', async () => {
+    const wide = acmTables(E, [{ logic: 'AND', arity: 1000 }, ...Array(1000).fill(ALLOWED_TREE[3]!)]);
+    await refusal(wide, /exceeds row limit/);
+    const partial = proveAccessControlRuntime(E, async (sql) => {
+      const result = acmQuery(acmTables(E), sql);
+      return { columns: result.columns.slice(1), rows: result.rows };
+    });
+    await expect(partial).rejects.toThrow(/omitted a requested column/);
   });
 });

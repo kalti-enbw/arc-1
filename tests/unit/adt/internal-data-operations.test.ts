@@ -28,6 +28,15 @@ describe('internal data-operation registry', () => {
 
   it('inventories exactly the sources ARC-1 reads for its own features', () => {
     expect(internalDataSources()).toEqual([
+      'ACMACCONDITION',
+      'ACMDCLMETADATAEN',
+      'ACMDCLMETADATAIE',
+      'ACMDCLMETADATAIN',
+      'ACMDTCONDITION',
+      'ACMENTITYSTATUS',
+      'ACMROLE',
+      'ACMRTCOND',
+      'ACMRTHEADER',
       'DD02L',
       'DDLDEPENDENCY',
       'SEOMETAREL',
@@ -47,6 +56,10 @@ describe('internal data-operation registry', () => {
   // Guards the guard: if someone adds a fixed internal read without registering it, the operator
   // impact matrix in the docs silently goes stale. This checks the code still reads what we declare.
   it.each([
+    ...INTERNAL_DATA_OPERATIONS.access_control_lineage.sources.map((source) => [
+      source,
+      'adt/access-control-runtime.ts',
+    ]),
     ['TADIR', 'adt/client.ts'],
     ['SEOMETAREL', 'handlers/navigate.ts'],
     ['TSTC', 'handlers/read.ts'],
