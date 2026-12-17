@@ -452,6 +452,8 @@ export interface TransportRequest {
   /** Human-readable target description (e.g. "Local Change Requests" when target is empty). */
   targetDesc?: string;
   tasks: TransportTask[];
+  /** Direct request attributes in organizer order. CTS positions retain leading zeros. */
+  attributes?: { attribute: string; value: string; position?: string }[];
   /**
    * Objects recorded directly on the REQUEST rather than under a task — the shape a transport
    * of copies uses. Kept separate from `tasks` so existing task-oriented callers
@@ -910,14 +912,22 @@ export interface GatewayErrorDetail {
 
 // ─── Message Class Types ────────────────────────────────────────────
 
+/** Single T100 message entry within a message class. */
+export interface MessageClassMessage {
+  number: string;
+  shortText: string;
+  /** SAP `mc:selfexplainatory` attribute; omitted when absent on GET. */
+  selfExplanatory?: boolean;
+  /** SAP `mc:documented` attribute; omitted when absent on GET. */
+  documented?: boolean;
+}
+
 /** Message class metadata from /sap/bc/adt/messageclass/{name} */
 export interface MessageClassInfo {
+  masterLanguage?: string;
   name: string;
   description: string;
-  messages: Array<{
-    number: string;
-    shortText: string;
-  }>;
+  messages: MessageClassMessage[];
   package: string;
 }
 

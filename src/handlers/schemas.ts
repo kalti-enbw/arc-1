@@ -1,4 +1,10 @@
 import { extensionReadFields, validateExtensionReadInput } from './extension-input.js';
+import {
+  batchMessageClassFields,
+  messageClassFields,
+  messageLanguage,
+  validateMessageClassInput,
+} from './message-class-input.js';
 
 /**
  * Zod v4 input schemas for all 12 MCP tools.
@@ -38,7 +44,7 @@ import { dumpFilters, validateDumpFilterInputs } from './dump-filter-inputs.js';
 import { resultHashError, sourcePreconditionError, supportsEditContent } from './editable-source.js';
 import { FUNCTION_PROCESSING_TYPES, FUNCTION_UPDATE_TASK_KINDS } from './function-processing.js';
 import { MANAGE_OBJECT_URI_SCHEMA } from './manage-fields.js';
-import { CLASS_WRITE_INCLUDES, KNOWN_BASE_TYPES } from './object-types.js';
+import { KNOWN_BASE_TYPES, SAPREAD_TYPE_INCLUDES, SAPWRITE_INCLUDES, sapWriteIncludeError } from './object-types.js';
 import { SAPQuerySchema, SAPQuerySchemaBtp } from './query-input.js';
 import { readMethodOptionError } from './read-method-options.js';
 import { readObjectNameIssue, SAPREAD_INPUT_CHECKS } from './read-object-input.js';
@@ -54,6 +60,7 @@ import {
   SAPWRITE_TYPES_BTP,
   SAPWRITE_TYPES_ONPREM,
 } from './tool-registry.js';
+import * as Transport from './transport-input.js';
 import { BATCH_CREATE_MAX_OBJECTS } from './write/batch-results.js';
 
 // Re-export the write-type matrix for schema consumers.
@@ -259,7 +266,7 @@ function validateSapReadInput(
     }
 
     const validIncludes: readonly string[] | undefined =
-      input.type === 'DDLS' ? SAPREAD_DDLS_INCLUDES : input.type === 'SRVB' ? ['service_info'] : undefined;
+      input.type === 'DDLS' ? SAPREAD_DDLS_INCLUDES : SAPREAD_TYPE_INCLUDES[input.type ?? ''];
     if (validIncludes && !validIncludes.includes(include)) {
       ctx.addIssue({
         code: 'custom',
@@ -457,21 +464,9 @@ const ddicFixedValueSchema = z.object({
     .optional(),
 });
 
-const messageClassMessageSchema = z.object({
-  number: z.string().regex(/^\d{1,3}$/, 'Message number must be 1-3 digits (000-999), e.g. "001".'),
-  shortText: z.string(),
-});
-
-const deleteMessagesUsage = 'deleteMessages requires action="update" and type="MSAG"; nothing was changed.';
 /** batch_create has no preview; a stripped item-level dryRun would otherwise create the object. */
 const batchItemDryRunUsage = 'batch_create has no dryRun preview; remove dryRun from objects[]. No write was made.';
 const batchItemDryRun = looseOptionalBoolean.refine((v) => v !== true, batchItemDryRunUsage);
-const deleteMessagesSchema = z
-  .array(messageClassMessageSchema.shape.number)
-  .max(1000)
-  .transform((numbers) => [...new Set(numbers.map((number) => number.padStart(3, '0')))])
-  .optional();
-
 const functionProcessingTypeSchema = z.enum(FUNCTION_PROCESSING_TYPES);
 const functionUpdateTaskKindSchema = z.enum(FUNCTION_UPDATE_TASK_KINDS);
 const ktdShortTextSchema = z.object({
@@ -501,6 +496,9 @@ function validateSapWriteInput(
     updateTaskKind?: string;
     shortTexts?: unknown[];
     deleteMessages?: string[];
+    language?: string;
+    messages?: unknown[];
+    description?: string;
     oldContent?: string;
     newContent?: string;
     expectedSourceHash?: string;
@@ -508,11 +506,9 @@ function validateSapWriteInput(
     rowTypeLength?: number;
     rowTypeDecimals?: number;
   },
-  ctx: { addIssue: (issue: { code: 'custom'; path: string[]; message: string }) => void },
+  ctx: z.RefinementCtx,
 ): void {
-  if (input.deleteMessages?.length && (input.action !== 'update' || input.type !== 'MSAG')) {
-    ctx.addIssue({ code: 'custom', path: ['deleteMessages'], message: deleteMessagesUsage });
-  }
+  validateMessageClassInput(input, ctx);
   if (input.type === 'TABL/DTT' && input.action !== 'update') {
     ctx.addIssue({
       code: 'custom',
@@ -522,7 +518,7 @@ function validateSapWriteInput(
   }
   if (input.action === 'edit_content') {
     const fail = (field: string, message: string) => ctx.addIssue({ code: 'custom', path: [field], message });
-    if (!supportsEditContent(input.type ?? '')) fail('type', 'edit_content supports PROG, INCL or TABL only.');
+    if (!supportsEditContent(input.type ?? '')) fail('type', 'edit_content supports PROG, INCL, TABL or FUNC only.');
     if (!input.oldContent) fail('oldContent', 'oldContent must be non-empty exact source text.');
     if (input.newContent === undefined)
       fail('newContent', 'newContent is required; an empty string deletes the matched text.');
@@ -544,12 +540,9 @@ function validateSapWriteInput(
       });
     }
 
-    if (input.type !== 'CLAS') {
-      ctx.addIssue({
-        code: 'custom',
-        path: ['include'],
-        message: 'SAPWrite include is only supported for type="CLAS".',
-      });
+    const includeError = sapWriteIncludeError(input.type, input.action, input.include);
+    if (includeError) {
+      ctx.addIssue({ code: 'custom', path: ['include'], message: includeError });
     }
   }
 
@@ -713,8 +706,7 @@ const batchObjectSchemaOnprem = z
     defaultComponentName: z.string().optional(),
     deactivateInputHistory: looseOptionalBoolean,
     changeDocument: looseOptionalBoolean,
-    messages: z.array(messageClassMessageSchema).optional(),
-    deleteMessages: z.custom<never>(() => false, deleteMessagesUsage).optional(),
+    ...batchMessageClassFields,
     dryRun: batchItemDryRun,
     serviceDefinition: z.string().optional(),
     bindingType: z.string().optional(),
@@ -771,8 +763,7 @@ const batchObjectSchemaBtp = z
     defaultComponentName: z.string().optional(),
     deactivateInputHistory: looseOptionalBoolean,
     changeDocument: looseOptionalBoolean,
-    messages: z.array(messageClassMessageSchema).optional(),
-    deleteMessages: z.custom<never>(() => false, deleteMessagesUsage).optional(),
+    ...batchMessageClassFields,
     dryRun: batchItemDryRun,
     serviceDefinition: z.string().optional(),
     bindingType: z.string().optional(),
@@ -812,7 +803,7 @@ export const SAPWriteSchema = z
     expectedResultHash: z.string().optional(),
     include: z.preprocess(
       (v) => (typeof v === 'string' && v.trim() === '' ? undefined : v),
-      z.enum(CLASS_WRITE_INCLUDES).optional(),
+      z.enum(SAPWRITE_INCLUDES).optional(),
     ),
     /** For action="edit_text_symbols": which textpool subobject to write. Defaults to symbols. */
     textPart: z.enum(SAPREAD_TEXT_ELEMENT_INCLUDES).optional(),
@@ -870,8 +861,8 @@ export const SAPWriteSchema = z
     defaultComponentName: z.string().optional(),
     deactivateInputHistory: looseOptionalBoolean,
     changeDocument: looseOptionalBoolean,
-    messages: z.array(messageClassMessageSchema).optional(),
-    deleteMessages: deleteMessagesSchema,
+    ...messageClassFields,
+    language: messageLanguage,
     serviceDefinition: z.string().optional(),
     bindingType: z.string().optional(),
     odataVersion: z.enum(['V2', 'V4']).optional(),
@@ -898,8 +889,8 @@ export const SAPWriteSchema = z
      * loop and only the already-written subset is batch-activated. */
     activateAtEnd: looseOptionalBoolean,
     dryRun: looseOptionalBoolean,
-    /** For action="generate": SAP's RAP service generator (handlers/write/generate.ts). */
-    generator: z.enum(['ui-service', 'webapi-service']).optional(),
+    /** For action="generate": SAP's RAP service or smbc generator (handlers/write/generate.ts). */
+    generator: z.enum(['ui-service', 'webapi-service', 'smbc']).optional(),
     /** FUNC structured signature parameters (issue #252). When provided, ARC-1 builds the
      * IMPORTING/EXPORTING/CHANGING/TABLES/EXCEPTIONS/RAISING clause from the array and
      * splices it into the FM source body. Backward-compatible: when omitted, the existing
@@ -935,7 +926,7 @@ export const SAPWriteSchemaBtp = z
     expectedResultHash: z.string().optional(),
     include: z.preprocess(
       (v) => (typeof v === 'string' && v.trim() === '' ? undefined : v),
-      z.enum(CLASS_WRITE_INCLUDES).optional(),
+      z.enum(SAPWRITE_INCLUDES).optional(),
     ),
     textPart: z.enum(['symbols']).optional(),
     method: z.string().optional(),
@@ -982,8 +973,7 @@ export const SAPWriteSchemaBtp = z
     defaultComponentName: z.string().optional(),
     deactivateInputHistory: looseOptionalBoolean,
     changeDocument: looseOptionalBoolean,
-    messages: z.array(messageClassMessageSchema).optional(),
-    deleteMessages: deleteMessagesSchema,
+    ...messageClassFields,
     serviceDefinition: z.string().optional(),
     bindingType: z.string().optional(),
     odataVersion: z.enum(['V2', 'V4']).optional(),
@@ -1005,7 +995,7 @@ export const SAPWriteSchemaBtp = z
      * pass. See SAPWriteSchema (on-prem) for the full contract. */
     activateAtEnd: looseOptionalBoolean,
     dryRun: looseOptionalBoolean,
-    generator: z.enum(['ui-service', 'webapi-service']).optional(),
+    generator: z.enum(['ui-service', 'webapi-service', 'smbc']).optional(),
     /** FUNC structured signature parameters — same shape as on-prem. Harmless on BTP since FUNC write
      * is on-prem-only. */
     parameters: z.array(fmParameterSchema).optional(),
@@ -1378,23 +1368,9 @@ const SAPDiagnoseSchemaBtp = sapDiagnoseInput
 
 // ─── SAPTransport ───────────────────────────────────────────────────
 
-export const SAPTransportSchema = z
+const transportBase = z
   .object({
-    action: z.enum([
-      'list',
-      'get',
-      'diff',
-      'create',
-      'release',
-      'delete',
-      'remove_object',
-      'reassign',
-      'release_recursive',
-      'check',
-      'history',
-      'layers',
-      'targets',
-    ]),
+    action: z.enum([...Transport.transportReadActions, ...Transport.transportWriteActions]),
     id: z.string().optional(),
     description: z.string().optional(),
     name: z.string().optional(),
@@ -1423,30 +1399,43 @@ export const SAPTransportSchema = z
     offset: z.coerce.number().optional(),
     limit: z.coerce.number().optional(),
   })
-  .strict()
-  .superRefine((input, ctx) => {
-    if (input.requestType !== undefined && input.action !== 'create') {
-      ctx.addIssue({ code: 'custom', path: ['requestType'], message: 'requestType is only supported for create.' });
-    }
-    // `type` is the object type; a request category there would silently create a Workbench request.
-    if (input.action === 'create' && /^[KWT]$/i.test(input.type ?? '')) {
-      ctx.addIssue({ code: 'custom', path: ['type'], message: 'type is an object type. Use requestType (K or W).' });
-    }
-    if (input.requestType === 'W' && (input.package !== undefined || input.transportLayer !== undefined)) {
-      ctx.addIssue({
-        code: 'custom',
-        path: ['requestType'],
-        message: 'package and transportLayer apply to Workbench requests only. Use target to set the destination.',
-      });
-    }
-    if (input.timeoutSeconds !== undefined && input.action !== 'release' && input.action !== 'release_recursive') {
-      ctx.addIssue({
-        code: 'custom',
-        path: ['timeoutSeconds'],
-        message: 'SAPTransport timeoutSeconds is only supported for release and release_recursive.',
-      });
-    }
-  });
+  .strict();
+
+// The BTP schema excludes both the mutations and their fields. A strict schema
+// rejects misplaced attribute values before an unrelated CTS operation runs.
+const withAttributes = transportBase.extend({
+  action: z.enum([...transportBase.shape.action.options, ...Transport.attributeActions]),
+  ...Transport.attributeFields,
+});
+
+function validateTransport(input: z.infer<typeof withAttributes>, ctx: z.RefinementCtx) {
+  if (input.requestType !== undefined && input.action !== 'create') {
+    ctx.addIssue({ code: 'custom', path: ['requestType'], message: 'requestType is only supported for create.' });
+  }
+  // `type` is the object type; a request category there would silently create a Workbench request.
+  if (input.action === 'create' && /^[KWT]$/i.test(input.type ?? '')) {
+    ctx.addIssue({ code: 'custom', path: ['type'], message: 'type is an object type. Use requestType (K or W).' });
+  }
+  if (input.requestType === 'W' && (input.package !== undefined || input.transportLayer !== undefined)) {
+    ctx.addIssue({
+      code: 'custom',
+      path: ['requestType'],
+      message: 'package and transportLayer apply to Workbench requests only. Use target to set the destination.',
+    });
+  }
+  if (input.timeoutSeconds !== undefined && input.action !== 'release' && input.action !== 'release_recursive') {
+    ctx.addIssue({
+      code: 'custom',
+      path: ['timeoutSeconds'],
+      message: 'SAPTransport timeoutSeconds is only supported for release and release_recursive.',
+    });
+  }
+}
+
+export const SAPTransportSchema = withAttributes
+  .superRefine(validateTransport)
+  .superRefine(Transport.validateAttributeFields);
+const SAPTransportSchemaBtp = transportBase.superRefine(validateTransport);
 
 // ─── SAPGit ─────────────────────────────────────────────────────────
 
@@ -1655,7 +1644,7 @@ export function getToolSchema(toolName: string, isBtp: boolean, textSearchAvaila
     case 'SAPDiagnose':
       return isBtp ? SAPDiagnoseSchemaBtp : SAPDiagnoseSchema;
     case 'SAPTransport':
-      return SAPTransportSchema;
+      return isBtp ? SAPTransportSchemaBtp : SAPTransportSchema;
     case 'SAPGit':
       return SAPGitSchema;
     case 'SAPContext':

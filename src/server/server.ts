@@ -30,12 +30,13 @@ import {
   setCachedDiscovery,
   setCachedFeatures,
 } from '../handlers/feature-cache.js';
+import { isLocalOnlyToolCall } from '../handlers/local-only.js';
 import { createQueryDefinition } from '../handlers/query-tool.js';
 import type { ToolResult } from '../handlers/shared.js';
 import { getToolDefinitions, type ToolDefinition, type ToolDefinitionOptions } from '../handlers/tools.js';
 import { VERSION } from '../version.js';
 import { logAuthSummary } from './auth-summary.js';
-import { API_KEY_PROFILES } from './config.js';
+import { API_KEY_PROFILES, normalizeSystemLabel } from './config.js';
 import { generateRequestId } from './context.js';
 import { isActionDenied, validatePluginDenyActions } from './deny-actions.js';
 import { canonicalDestinationUrl, opaqueDestinationValue } from './destination-discovery.js';
@@ -711,13 +712,14 @@ export function createServer(config: ServerConfig, options: CreateServerOptions 
     // The no-auth bootstrap server has an empty surface and cannot dispatch target calls.
     config = buildAggregateToolSurfaceConfig(multiTarget.instanceConfig, visibleTargets);
   }
+  const systemLabel = multiTarget ? '' : normalizeSystemLabel(config.systemLabel);
   const server = new Server(
     { name: config.serverName, version: VERSION },
     {
       capabilities: { tools: { listChanged: true } },
       instructions: multiTarget
         ? buildMultiTargetServerInstructions(multiTarget)
-        : buildServerInstructions(config.systemLabel),
+        : buildServerInstructions(systemLabel),
     },
   );
   const apiKeyProvenanceVerifier = createConfiguredApiKeyVerifier(config);
@@ -732,13 +734,9 @@ export function createServer(config: ServerConfig, options: CreateServerOptions 
 
   let schemaNullableAutoClientInfoLogged = false;
 
-  // Register tool listing — filtered by user's scopes when auth is active
   server.setRequestHandler(ListToolsRequestSchema, async (_request, extra) => {
-    // Never wait for the startup probe here. tools/list is protocol handshake, not SAP work:
-    // clients cancel it on their own schedule (Cline at ~5s) and a probe against a real system
-    // can outlast that, which used to leave the client with zero tools. Answer from whatever is
-    // cached now — unknown features yield a SUPERSET of the probed surface, never a subset, so
-    // nothing is ever missing — and let tools/list_changed deliver the narrowed list below.
+    // Never wait for SAP during the handshake. Serve the cached surface or its unprobed
+    // superset before clients time out, then narrow it via tools/list_changed.
     const featureKey = config.targetId ?? config.destinationName;
     // Multi-target schemas are immutable process contracts. User-backed feature probes may
     // improve runtime errors, but must never rewrite another user's tools/list response.
@@ -809,6 +807,9 @@ export function createServer(config: ServerConfig, options: CreateServerOptions 
       }
     }
 
+    if (systemLabel) {
+      tools = tools.map((tool) => ({ ...tool, description: `SAP system: ${systemLabel}. ${tool.description}` }));
+    }
     warnIfToolsListTooLarge(tools);
     return { tools };
   });
@@ -842,16 +843,11 @@ export function createServer(config: ServerConfig, options: CreateServerOptions 
       multiTargetMcpRateLimitConsumed = prepared.mcpRateLimitConsumed;
     }
 
-    if (startupAuthPreflightPromise && !multiTarget) {
+    if (startupAuthPreflightPromise && !multiTarget && !isLocalOnlyToolCall(toolName, args)) {
       const startupAuth = await startupAuthPreflightPromise;
       if (startupAuth.blocking) {
         return {
-          content: [
-            {
-              type: 'text' as const,
-              text: formatStartupAuthPreflightToolError(startupAuth),
-            },
-          ],
+          content: [{ type: 'text' as const, text: formatStartupAuthPreflightToolError(startupAuth) }],
           isError: true,
         } as Record<string, unknown>;
       }
@@ -1260,8 +1256,6 @@ export async function createAndStartServer(
   }
 
   const singleTargetOverlap = resolveSingleTargetOverlapState(config, btpProxy, !!bearerTokenProvider);
-  const singleTargetConnectionFingerprint = singleTargetOverlap.connectionFingerprint;
-  const singleTargetUsesSharedBasic = singleTargetOverlap.usesSharedBasic;
 
   // Destination-discovered multi-target snapshot. Discovery failure degrades only the new routes.
   let registry: DestinationRegistry | undefined;
@@ -1280,18 +1274,20 @@ export async function createAndStartServer(
       );
     }
     registry = await discoverMultiTargetRegistry(config, btpConfig);
+    const { quarantined, disabled } = registry.counts;
     logger.info('Multi-target registry loaded', {
       available: registry.available,
       targets: registry.targets.length,
-      quarantined: registry.diagnostics.filter((entry) => entry.status === 'quarantined').length,
-      disabled: registry.diagnostics.filter((entry) => entry.status === 'disabled').length,
+      quarantined,
+      disabled,
+      hint: quarantined ? 'Run SAPTargets as admin on /multi/mcp for quarantine reasons.' : undefined,
       revision: registry.revision,
       failure: registry.failure?.code,
     });
     const duplicateSingleTargets = duplicateSingleTargetIds(
       registry,
       [btpDestination, process.env.SAP_BTP_PP_DESTINATION],
-      singleTargetConnectionFingerprint,
+      singleTargetOverlap.connectionFingerprint,
     );
     const duplicateSharedBasicTargets = sharedBasicSingleTargetConflicts(
       registry,
@@ -1299,8 +1295,8 @@ export async function createAndStartServer(
       // SAP_BTP_PP_DESTINATION belongs exclusively to the JWT PP path and may
       // legitimately name a discovered target without creating a shared-identity overlap.
       btpDestination,
-      singleTargetConnectionFingerprint,
-      singleTargetUsesSharedBasic,
+      singleTargetOverlap.connectionFingerprint,
+      singleTargetOverlap.usesSharedBasic,
     );
     if (duplicateSharedBasicTargets.length > 0) {
       throw new Error(
