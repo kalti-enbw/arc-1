@@ -358,17 +358,17 @@ keep unknown kinds fail-closed.
 
 **Remaining gap.** The active blocklist admits a CDS view whose entry entity has an access control
 only when the merged ACM runtime condition (816) reads nothing but the entity's own elements, the
-session, the caller's authorizations, association path targets and PFCG mapping data sources
-(`ACMPFCGMAPPING.DATASOURCE_NAME`), each checked like a direct source. SACF scenarios and the
+session, the caller's authorizations, association path targets, PFCG mapping data sources
+(`ACMPFCGMAPPING.DATASOURCE_NAME`) and the entities named by `custom_configuration_values`, each
+checked like a direct source. SACF scenarios and the
 system-state functions (`toggle_runtime_state`, `switch_runtime_state`, `sacf_check_in_use`,
 `optional_element_exists`) are admitted because they read no source of the statement. It still
-refuses user-defined aspects, `custom_configuration_values`, `$parameters` and runtime inheritance,
-because their sources are absent from SAP's SQL dependency graph and can expose a blocked source
-through result-row presence. Business partner, supplier and customer views combine
-`pfcg_mapping` with `custom_configuration_values` and stay refused.
+refuses user-defined aspects, `$parameters` and runtime inheritance, because their sources are absent
+from SAP's SQL dependency graph and can expose a blocked source through result-row presence. The
+mapping sources of the supplier and customer views read a CDS table function and stay refused.
 
-**Resume with.** Capture aspect entities (`ACMASPECT.ENTITY_NAME`) and function inputs, then run the
-same lineage check on each and refuse any blocked hit. Keep unknown forms fail-closed.
+**Resume with.** Capture aspect entities (`ACMASPECT.ENTITY_NAME`), then run the same lineage check on
+each and refuse any blocked hit. Keep unknown forms fail-closed.
 
 <a id="compat-28"></a>
 ### COMPAT-28 — Prove extended CDS view lineage under the data-source blocklist

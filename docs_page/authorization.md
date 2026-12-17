@@ -193,9 +193,9 @@ While the list is active, these are refused rather than guessed at:
 - CDS association and column paths;
 - `SELECT SINGLE`, caller-supplied `INTO`/`APPENDING`, multiple statements, DML;
 - CDS table functions — live SAP does not expose their AMDP `USING` lineage in the graph;
-- CDS views whose entry entity has an access control that reads configuration or an entity other
-  than a provable association target or PFCG mapping source — user-defined aspects and
-  configuration functions read sources that the SQL dependency graph omits ([COMPAT-27](roadmap.md#compat-27)). SAP does not
+- CDS views whose entry entity has an access control that reads an entity other than a provable
+  association target, PFCG mapping source or configuration entity — user-defined aspects, for
+  example, read sources that the SQL dependency graph omits ([COMPAT-27](roadmap.md#compat-27)). SAP does not
   evaluate the access controls of nested views, so those do not refuse the request;
 - CDS views with active view extensions — the SQL graph does not prove all extension sources
   ([COMPAT-28](roadmap.md#compat-28));
@@ -259,6 +259,8 @@ when:
 - an `aspect pfcg_auth` leaf may compare one group of elements through a PFCG mapping, as in
   `( { CompanyCode } ) = aspect pfcg_auth( F_CC_HIER, pfcg_mapping = I_CompanyCodeHierAuth, … )`,
   only with `=`: the group and the mapping require each other;
+- a leaf may compare the result of `custom_configuration_values( entity => …, field => …
+  [, quantifier => exists | all] )` with a literal, only with `=`;
 - no leaf text is truncated (`COND_CANON_EXTUSE`);
 - the header is not older than any contributing role or mapping policy, found through the entity's
   roles and their inheritance (`ACMDCLMETADATAEN`/`IE`/`IN`, `ACMROLE`, `ACMAGGREGATE`, UTC
@@ -281,14 +283,21 @@ as a path target; a blocked source behind it denies the request with `DATA_SOURC
 path `entry -> mapping -> source -> …`. A missing, ambiguous or differing mapping, more than 16
 mappings, or a source without provable lineage keep the refusal.
 
-Anything else keeps the refusal: user-defined aspects, other DCL functions such as
-`custom_configuration_values` or the context-node functions, `all`/`exists` quantifiers outside
+The entity that `custom_configuration_values` names is a customizing view that SAP reads for the
+comparison. It passes the same lineage check as a direct source, including its own access control;
+a blocked source behind it denies the request with `DATA_SOURCE_BLOCKED` and the path
+`entry -> CUSTOM_CONFIGURATION_VALUES -> entity -> …`. More than 16 such entities, an entity without
+provable lineage, or an access control that leads back to an entity under proof keep the refusal.
+
+Anything else keeps the refusal: user-defined aspects, other DCL functions such as the
+context-node functions, `all`/`exists` quantifiers outside
 paths, `$parameters`, enumeration constants, runtime inheritance, hierarchy and exception operators, switchable roles, an inheritance cycle or more than
 10 inheritance levels, and any unknown value or shape. A missing, stale or unreadable runtime
 condition refuses as before, as does a system without these tables. The graph's SQL sources are
 still checked against the list as for any view. Each access-controlled entry entity adds at least
 nine fixed reads to the decision, plus one catalog read per entity a path starts from, two reads
-for its PFCG mappings, and the lineage reads of each path target and mapping source.
+for its PFCG mappings, and the lineage reads of each path target, mapping source and configuration
+entity.
 
 ### Cost, and what this is not
 
