@@ -11,7 +11,8 @@
  * from the active association catalog (DD08B) of the entity the step starts from, never from the entity
  * the condition was inherited from, and every entity a path reads is returned to the caller, which must
  * prove its SQL lineage. A PFCG mapping is resolved through its access policy (ACMPFCGMAPPING) to the
- * data source SAP reads it from, which is returned the same way. User-defined aspects, other DCL
+ * data source SAP reads it from, which is returned the same way, as is the entity that
+ * CUSTOM_CONFIGURATION_VALUES names in the condition text. User-defined aspects, other DCL
  * functions, quantifiers outside paths, parameters, runtime inheritance, truncated condition texts and
  * any unknown value are refused. The header must not be older than any contributing role or mapping
  * policy (all UTC), found through the role and inheritance metadata.
@@ -39,6 +40,7 @@ const MAX_CONTRIBUTORS = 64;
 const MAX_PATH_STEPS = 8;
 const MAX_PATH_ASSOCIATIONS = 32;
 const MAX_MAPPINGS = 16;
+const MAX_CONFIGURATIONS = 16;
 /** DD08B target kinds: table, CDS entity, view entity, projection view. The caller proves their lineage. */
 const PATH_TARGET_KINDS = new Set(['T', 'B', 'W', 'R']);
 const QUANTIFIERS = new Set(['ALL', 'EXISTS']);
@@ -86,18 +88,26 @@ const REFUSED_MARKERS = ['=>', '$PARAMETERS', '.#'];
 const STATE_FUNCTION =
   /^(?<name>TOGGLE_RUNTIME_STATE|SWITCH_RUNTIME_STATE|SACF_CHECK_IN_USE|OPTIONAL_ELEMENT_EXISTS)\s*\(\s*NAME\s*=>\s*[A-Z0-9_/]{1,40}(?<object>\s*,\s*OBJECT\s*=>\s*[A-Z0-9_/]{1,40})?\s*\)\s+IS\s+(?<negated>NOT\s+)?INITIAL$/;
 
+/**
+ * A DCL function that compares a field of another entity, a customizing view, with a literal. The
+ * condition text is the only place that names the entity.
+ */
+const CONFIGURATION_VALUES =
+  /^CUSTOM_CONFIGURATION_VALUES\s*\(\s*ENTITY\s*=>\s*(?<entity>[A-Z0-9_/]{1,30})\s*,\s*FIELD\s*=>\s*[A-Z0-9_/]{1,30}(?:\s*,\s*QUANTIFIER\s*=>\s*(?:EXISTS|ALL))?\s*\)\s*=\s*'(?:[^']|'')*'$/;
+
 type Row = Record<string, string>;
 type Filter = { field: string; op: '=' | 'IN'; value: string };
 type Token = { kind: 'literal' | 'number' | 'session' | 'word' | 'symbol'; text: string };
 
 /**
- * An entity an access condition reads: through the first association chain that reaches it, or, with
- * `mapping` set, as the data source of that PFCG mapping (`path` is then the mapping name).
+ * An entity an access condition reads: through the first association chain that reaches it, as the
+ * data source of a PFCG mapping (`path` is then the mapping name), or as the configuration entity of a
+ * DCL function (`path` is then the function name).
  */
 export interface AccessControlPathTarget {
   path: string;
   entity: string;
-  mapping?: true;
+  origin?: 'mapping' | 'configuration';
 }
 
 const refuse = (message: string) => new AccessControlRuntimeError(message);
@@ -193,8 +203,8 @@ function tokenize(text: string): Token[] | undefined {
 type LeafForm = 'own' | 'none' | 'path';
 type Mapping = { name: string; object: string };
 type ParsedLeaf = { operator: string; aspect: string; paths: string[][]; mapping?: Mapping };
-/** What one leaf reads beyond the entity: association chains and PFCG mappings. */
-type LeafReads = { paths: string[][]; mappings: Mapping[] };
+/** What one leaf reads beyond the entity: association chains, PFCG mappings and configuration entities. */
+type LeafReads = { paths: string[][]; mappings: Mapping[]; configurations: string[] };
 
 /**
  * Parse one whitelisted leaf form. Returns the comparison operator, the aspect it uses and the
@@ -328,10 +338,10 @@ function parseLeaf(tokens: Token[], form: LeafForm, quantifier: string): ParsedL
 
 /**
  * Validate one runtime leaf against its access condition and return the association chains it
- * follows and the PFCG mappings it uses; `position` only labels the refusal.
+ * follows, the PFCG mappings it uses and the configuration entities it names; `position` only labels the refusal.
  */
 function checkLeaf(entity: string, runtime: Row, definition: Row, position: number): LeafReads {
-  const none: LeafReads = { paths: [], mappings: [] };
+  const none: LeafReads = { paths: [], mappings: [], configurations: [] };
   const at = `leaf ${position}`;
   const pathType = value(definition, 'PATH_TYPE');
   const aspect = value(definition, 'ASPECT_TYPE');
@@ -373,6 +383,13 @@ function checkLeaf(entity: string, runtime: Row, definition: Row, position: numb
     }
     return none;
   }
+  const configuration = CONFIGURATION_VALUES.exec(text)?.groups?.entity;
+  if (configuration) {
+    if (pathType !== 'FIELDVIEW' || aspect || operator !== '=') {
+      throw refuse(`${at} is not a whitelisted configuration function`);
+    }
+    return { ...none, configurations: [configuration] };
+  }
   if (REFUSED_MARKERS.some((marker) => text.includes(marker))) {
     throw refuse(`${at} uses a function, mapping, parameter or enumeration`);
   }
@@ -389,7 +406,7 @@ function checkLeaf(entity: string, runtime: Row, definition: Row, position: numb
     if (steps.some((step) => !ARTIFACT_NAME.test(step))) throw refuse(`${at} names an invalid association`);
   }
   if (parsed.mapping && !ARTIFACT_NAME.test(parsed.mapping.name)) throw refuse(`${at} names an invalid mapping`);
-  return { paths: parsed.paths, mappings: parsed.mapping ? [parsed.mapping] : [] };
+  return { ...none, paths: parsed.paths, mappings: parsed.mapping ? [parsed.mapping] : [] };
 }
 
 /**
@@ -438,7 +455,7 @@ async function resolveMappings(
     if (createdAt === undefined) throw refuse(`the access policy of PFCG mapping ${name} is missing`);
     if (createdAt > changedAt) throw refuse('runtime header is older than a PFCG mapping policy');
     const source = artifact(row, 'DATASOURCE_NAME');
-    if (!targets.has(source)) targets.set(source, { path: name, entity: source, mapping: true });
+    if (!targets.has(source)) targets.set(source, { path: name, entity: source, origin: 'mapping' });
   }
   return [...targets.values()];
 }
@@ -581,7 +598,8 @@ async function contributingRoles(read: AccessControlRowReader, entity: string): 
 
 /**
  * Throw AccessControlRuntimeError unless the merged runtime condition of `entity` is current and
- * whitelisted. Returns the entities its association paths read; the caller must prove their lineage.
+ * whitelisted. Returns the entities its association paths, PFCG mappings and configuration functions
+ * read; the caller must prove their lineage.
  * Read failures propagate unchanged; the caller treats them as unresolved too.
  */
 export async function proveAccessControlRuntime(
@@ -670,12 +688,17 @@ export async function proveAccessControlRuntime(
   }
   const paths: string[][] = [];
   const mappings: Mapping[] = [];
+  const configurations = new Set<string>();
   for (const leaf of leaves) {
     const definition = definitions.get(designs.get(runtimeId(leaf, 'DTCONDITION_ID'))!);
     if (!definition) throw refuse('a runtime leaf has no access condition');
     const reads = checkLeaf(entity, leaf, definition, count(leaf, 'SEQUENCEPOS'));
     paths.push(...reads.paths);
     mappings.push(...reads.mappings);
+    for (const name of reads.configurations) configurations.add(name);
+  }
+  if (configurations.size > MAX_CONFIGURATIONS) {
+    throw refuse(`access-control conditions name more than ${MAX_CONFIGURATIONS} configuration entities`);
   }
 
   const roles = await contributingRoles(read, entity);
@@ -688,5 +711,11 @@ export async function proveAccessControlRuntime(
   if (roles.some((role) => !found.has(role))) throw refuse('a contributing role is missing');
   const targets = paths.length > 0 ? await resolvePaths(read, entity, paths) : [];
   const sources = mappings.length > 0 ? await resolveMappings(read, mappings, changedAt) : [];
-  return [...targets, ...sources.filter((source) => !targets.some((target) => target.entity === source.entity))];
+  return [
+    ...targets,
+    ...sources.filter((source) => !targets.some((target) => target.entity === source.entity)),
+    ...[...configurations].map(
+      (entity): AccessControlPathTarget => ({ path: 'CUSTOM_CONFIGURATION_VALUES', entity, origin: 'configuration' }),
+    ),
+  ];
 }

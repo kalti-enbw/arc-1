@@ -1587,7 +1587,8 @@ Gotchas worth knowing before changing anything here:
   association of an entity, including exposed, redirected (`STRUCOBJN_T` is the redirect target)
   and prefix-renamed ones (`/SAP/1__SUPPLIER`), so one lookup per step needs no source parsing.
   Path targets run `enforceBlockedDataSources` with `entry = false`: their own DCL is inactive
-  and must not trigger a nested ACM proof.
+  and must not trigger a nested ACM proof. Entities of `CUSTOM_CONFIGURATION_VALUES` run with
+  `entry = true`, because SAP does not document whether it evaluates their DCL.
 - **Fixtures are real captures.** `tests/fixtures/xml/cds-dependency-graph-*.xml` came from live 750 /
   758 and the sanitized 816 graph supplied in #912; provenance is in the linked research.
   Do not hand-write graph XML for kind decisions.

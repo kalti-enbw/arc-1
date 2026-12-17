@@ -847,6 +847,74 @@ describe('entry-level CDS access control through the real client', () => {
     },
   );
 
+  // Recorded 816 shape: the data-controller block of I_BusinessPartner names a customizing view.
+  const configurationLeaf = (entity: string): AcmNode => ({
+    path: 'FIELDVIEW',
+    op: '=',
+    cond: `CUSTOM_CONFIGURATION_VALUES( ENTITY => ${entity}, FIELD => CONFIG_VALUE, QUANTIFIER => EXISTS ) = 'X'`,
+  });
+  const BP = 'I_BUSINESSPARTNER';
+  const CONFIG = 'I_BPDATACONTROLLERCONFIG';
+  /** `configTree`: the access control of the configuration entity itself; SAP's own has none. */
+  const configuredClient = (blocked: string[], entity = CONFIG, configTree?: AcmNode[]) => {
+    const tables = acmTables(BP, [{ logic: 'OR', arity: 2 }, companyLeaf, configurationLeaf(entity)]);
+    if (configTree) {
+      for (const [table, rows] of Object.entries(acmTables(CONFIG, configTree, 1)))
+        (tables[table] ??= []).push(...rows);
+    }
+    const graph = entityGraph(CONFIG, 'BUT_DC_CONFIG');
+    return dclClient(BP, entityGraph(BP, 'BUT000'), blocked, tables, 200, {
+      [CONFIG]: configTree ? graph : graph.replace('AC_STATE">DEFINED<', 'AC_STATE">NONE<'),
+    });
+  };
+  const queryBp = (c: ReturnType<typeof client>) => c.runQuery(`SELECT * FROM ${BP}`, 1);
+
+  it('allows the entry when no source behind its configuration entity is blocked', async () => {
+    await expect(queryBp(configuredClient(['USR02']))).resolves.toBeDefined();
+    expect(appPosts()).toHaveLength(1);
+    expect(acmPosts()).toHaveLength(9);
+  });
+
+  it('refuses the entry when its configuration entity reads a blocked table', async () => {
+    await expect(queryBp(configuredClient(['BUT_DC_CONFIG']))).rejects.toMatchObject({
+      code: 'DATA_SOURCE_BLOCKED',
+      matchedSource: 'BUT_DC_CONFIG',
+      sourcePath: [BP, 'CUSTOM_CONFIGURATION_VALUES', CONFIG, 'BUT_DC_CONFIG'],
+    });
+    expect(appPosts()).toHaveLength(0);
+  });
+
+  it('refuses the entry when its configuration entity has no provable lineage', async () => {
+    await expect(queryBp(configuredClient(['USR02'], 'I_UNKNOWN'))).rejects.toMatchObject({
+      code: 'DATA_LINEAGE_UNRESOLVED',
+      reason: expect.stringContaining(
+        'DCL function CUSTOM_CONFIGURATION_VALUES reads I_UNKNOWN, whose lineage is unresolved',
+      ),
+    });
+    expect(appPosts()).toHaveLength(0);
+  });
+
+  it('proves the access control of a configuration entity like that of an entry', async () => {
+    await expect(queryBp(configuredClient(['USR02'], CONFIG, [companyLeaf]))).resolves.toBeDefined();
+    const aspect: AcmNode = { path: 'FIELDVIEW', aspect: 'GENERIC', op: '=', cond: '( USERID ) = ASPECT SOME_ASPECT' };
+    await expect(queryBp(configuredClient(['USR02'], CONFIG, [aspect]))).rejects.toMatchObject({
+      code: 'DATA_LINEAGE_UNRESOLVED',
+      reason: expect.stringContaining('uses a user-defined aspect'),
+    });
+    expect(appPosts()).toHaveLength(1);
+  });
+
+  it.each([
+    ['itself', CONFIG],
+    ['the entry', BP],
+  ])('refuses a configuration entity whose access control leads back to %s', async (_, target) => {
+    await expect(queryBp(configuredClient(['USR02'], CONFIG, [configurationLeaf(target)]))).rejects.toMatchObject({
+      code: 'DATA_LINEAGE_UNRESOLVED',
+      reason: expect.stringContaining(`the access-control lineage leads back to ${target}`),
+    });
+    expect(appPosts()).toHaveLength(0);
+  });
+
   it('refuses an association missing from the catalog of the entry entity', async () => {
     const tables = lineItem('I_OPERATIONALACCTGDOCITEM', 'I_CLEAN');
     tables.DD08B = tables.DD08B!.filter((row) => row.STRUCOBJN !== 'I_OPERATIONALACCTGDOCITEM');
