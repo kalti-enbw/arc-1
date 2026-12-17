@@ -1,14 +1,17 @@
 /** Keep a class surgery's source, structure and write within one SAP lock. */
+
 import { lockObject, unlockObject, updateSource } from '../../adt/crud.js';
 import { AdtSafetyError } from '../../adt/errors.js';
 import type { AdtHttpClient } from '../../adt/http.js';
 import { checkOperation, OperationType } from '../../adt/safety.js';
 import { assertResultHash, assertSourceHash } from '../../adt/source-precondition.js';
+import { readSource } from '../../adt/source-read.js';
 import type { ClassStructure } from '../../adt/types.js';
 import { parseClassStructure } from '../../adt/xml-parser.js';
 import { logger } from '../../server/logger.js';
 import { getCachedFeatures } from '../feature-cache.js';
 import type { ToolResult } from '../shared.js';
+import { assertClassMethodLayout } from '../write-helpers.js';
 import type { SapWriteContext } from './context.js';
 import { isDryRun, previewReadOptions, readEditableForPreview, sourcePreviewResult } from './dry-run.js';
 
@@ -31,10 +34,9 @@ export async function withClassEdit(
     const lock = await lockObject(session, client.safety, objectUrl, 'MODIFY', getCachedFeatures()?.abapRelease);
     let writeAttempted = false;
     const read = async (url: string, checkSource = true) => {
-      checkOperation(client.safety, OperationType.Read, 'GetSource');
       // SAP returns the editable draft (active when none exists). Both endpoints must use
       // this same selection under the lock; caches and inactive worklists can be stale.
-      const source = (await session.get(url, { 'Cache-Control': 'no-cache' })).body;
+      const source = (await readSource(session, client.safety, url)).body;
       if (checkSource) assertSourceHash(source, ctx.args.expectedSourceHash as string | undefined, url);
       return source;
     };
@@ -48,6 +50,7 @@ export async function withClassEdit(
           return { main, structure };
         },
         async save(url, source) {
+          if (url === srcUrl) assertClassMethodLayout(ctx.type, name, source, ctx.config);
           // A dry run's resultHash also covers inputs outside the source (objectstructure ranges).
           assertResultHash(source, ctx.args.expectedResultHash as string | undefined, url);
           writeAttempted = true;
@@ -109,6 +112,7 @@ async function previewClassEdit(
       return { main, structure: parseClassStructure(structureXml, name) };
     },
     async save(url, source, notes) {
+      if (url === srcUrl) assertClassMethodLayout(type, name, source, ctx.config);
       planned = { url, source, notes };
     },
   });

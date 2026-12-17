@@ -124,8 +124,11 @@ describe('pinned write policy composition', () => {
     for (const config of forbidden) expect(multiTargetInvocationDecision('SAPWrite', write, config)).toBe('forbidden');
     for (const [tool, args] of [
       ['SAPGit', { action: 'pull' }],
+      ['SAPWrite', { action: 'generate', generator: 'smbc', type: 'TABL', name: 'ZTEST', package: '$TMP' }],
       ['Custom_tool', {}],
       ['SAPTransport', { action: 'create' }],
+      ['SAPTransport', { action: 'add_attribute' }],
+      ['SAPTransport', { action: 'modify_attribute' }],
       ['SAPTransport', { action: 'release' }],
       ['SAPManage', { action: 'create_package' }],
       ['SAPActivate', { action: 'publish_srvb', name: 'ZSB' }],
@@ -189,6 +192,28 @@ describe('pinned write policy composition', () => {
     for (const value of ['', ',', 'Z*,', 'ＺTEAM', 'Z'.repeat(129), Array(129).fill('Z').join(',')])
       expect(() => parseDestinationAllowlist(value, 'packages')).toThrow();
   });
+  it('accepts explicit namespace prefixes only for packages and enforces both package lists (#1456)', async () => {
+    const r = registry({
+      'arc1.allowed_packages': 'Z*,Y*,$TMP,/company/*',
+      'arc1.allowed_transports': 'ZZZ*',
+    });
+    expect(r.targets).toHaveLength(1);
+    const cfg = buildMultiTargetConfig(base, r.targets[0], {
+      mode: 'pinned',
+      authorization: projectMultiTargetRequest(r, auth()),
+    });
+    const safety = { ...defaultSafetyConfig(), ...cfg };
+    expect(safety.allowWrites).toBe(true);
+    await expect(checkPackage(safety, '/COMPANY/APP')).rejects.toThrow();
+    const allowed = { ...safety, allowedPackages: ['/COMPANY/APP', '/COMPANY2/APP'] };
+    await expect(checkPackage(allowed, '/COMPANY/APP')).resolves.toBeUndefined();
+    await expect(checkPackage(allowed, '/COMPANY2/APP')).rejects.toThrow();
+    expect(() => parseDestinationAllowlist('/COMPANY/*', 'transports')).toThrow();
+  });
+  it('rejects malformed namespace patterns even alongside a valid package rule', () => {
+    for (const value of ['/NS/', '/NS/**', '/*', '//*', '/NS*', '/NS//*', '/NS/*X'])
+      expect(() => parseDestinationAllowlist(`Z*,${value}`, 'packages')).toThrow();
+  });
   it('rejects malformed write grants without broadening the read grant', () => {
     for (const value of [['*'], ['A4H/001', '*'], ['A4H/001,A4H/100'], ['a4h/001', 'Ａ4H/100']])
       expect(parseTargetGrant(auth(value), 'arc1_write_targets').mode).toBe('none');
@@ -231,7 +256,7 @@ describe('pinned write policy composition', () => {
     expect(write.annotations).toMatchObject({ readOnlyHint: false, destructiveHint: true, idempotentHint: false });
     const single = getToolDefinitions(config);
     const singleWrite = single.find((t) => t.name === 'SAPWrite')!;
-    const excludedFields = new Set(['oldContent', 'newContent', 'generator']);
+    const excludedFields = new Set(['oldContent', 'newContent', 'generator', 'language']);
     expect(Object.keys(write.inputSchema.properties as object)).toEqual(
       Object.keys(singleWrite.inputSchema.properties as object).filter((key) => !excludedFields.has(key)),
     );
@@ -243,6 +268,7 @@ describe('pinned write policy composition', () => {
     expect((singleWrite.inputSchema.properties as any).action.enum).toEqual(
       expect.arrayContaining(['edit_content', 'generate']),
     );
+    expect(JSON.stringify(write)).not.toContain('Optional language');
     expect(JSON.stringify(write)).not.toMatch(/edit_content|oldContent|newContent|\bgenerate\b|generator/);
     const activate = definitions.find((t) => t.name === 'SAPActivate')!;
     expect(activate.inputSchema.properties).not.toHaveProperty('preaudit');
