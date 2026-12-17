@@ -8,8 +8,8 @@ import {
   AccessControlRuntimeError,
   proveAccessControlRuntime,
 } from './access-control-runtime.js';
+import { ActiveDdlReader, type ActiveDdlText } from './active-ddl-reader.js';
 import { CdsExtensionError, checkExtensionGrammar, readExtensions, skipAnnotations } from './cds-extension.js';
-import type { SourceReadResult } from './client.js';
 import {
   asciiTrim,
   canonicalDataSourceName,
@@ -30,7 +30,6 @@ const MAX_GRAPH_NODES = 1_000;
 const MAX_DIRECT_SOURCES = 64;
 const MAX_REPLACEMENT_SOURCES = 256;
 const MAX_RESOLUTION_ROOTS = 64;
-const MAX_ACTIVE_DDL_SOURCES = 64;
 /** Extension texts read in one request, over all extended views; counted apart from the active DDLS sources. */
 const MAX_EXTENSION_SOURCES = 128;
 const MAX_ACTIVE_DDL_SOURCE_CHARS = 1_000_000;
@@ -345,7 +344,7 @@ export interface DataSourcePolicyBackend {
   dependencyGraphAccept(): string | undefined;
   readDependencyGraph(path: string, accept: string): Promise<string>;
   readActiveDdlMetadata(name: string): Promise<string>;
-  readActiveDdlSource(name: string): Promise<Pick<SourceReadResult, 'statusCode' | 'source'>>;
+  readActiveDdlSource(name: string): Promise<ActiveDdlText>;
   /** One fixed single-table TABLE_QUERY on an access-control runtime or extension catalog table. */
   readAccessControlRows(sql: string, maxRows: number): Promise<{ columns: string[]; rows: Record<string, string>[] }>;
 }
@@ -364,11 +363,16 @@ export class DataSourceBlocklistGuard {
   private readonly provenAccessControls = new Set<string>();
   /** Access-control path targets and extension sources whose lineage passed in this request; never shared across requests. */
   private readonly provenPathTargets = new Set<string>();
+  private readonly ddlReader: ActiveDdlReader;
 
   constructor(
     private readonly blockedSources: string[],
     private readonly backend: DataSourcePolicyBackend,
-  ) {}
+  ) {
+    this.ddlReader = new ActiveDdlReader(backend, () => {
+      this.metadataRequests += 1;
+    });
+  }
 
   /**
    * Run one policy decision and record exactly one audit event for it, allow or deny.
@@ -401,6 +405,7 @@ export class DataSourceBlocklistGuard {
         durationMs: Date.now() - started,
       });
     } catch (error) {
+      await this.ddlReader.stop();
       if (!(error instanceof DataSourcePolicyError)) {
         // Unexpected failures still deny (fail closed), but the client only ever sees a generic,
         // redacted reason. Log the real error here so a genuine defect cannot hide behind
@@ -672,6 +677,14 @@ export class DataSourceBlocklistGuard {
       for (const child of node.children) collectSources(child);
     };
     collectSources(graph);
+    // The visit below judges the sources one by one in graph order; only their reads overlap.
+    const startReads = (node: CdsDependencyNode): void => {
+      if ((CDS_VIEW_KINDS as readonly string[]).includes(node.kind) && node.ddlSource) {
+        this.ddlReader.readSource(node.ddlSource);
+      }
+      for (const child of node.children) startReads(child);
+    };
+    startReads(graph);
     const visit = async (node: CdsDependencyNode): Promise<void> => {
       if ((CDS_VIEW_KINDS as readonly string[]).includes(node.kind)) {
         const source = node.ddlSource;
@@ -682,11 +695,9 @@ export class DataSourceBlocklistGuard {
           throw new DataSourceLineageError(`CDS graph did not prove a consistent entity for DDLS source ${source}`);
         }
         if (!inspected) {
-          if (this.inspectedDdlSources.size >= MAX_ACTIVE_DDL_SOURCES) {
-            throw new DataSourceLineageError('active DDLS source inspection limit exceeded');
-          }
-          this.metadataRequests += 1;
-          const metadataXml = await this.backend.readActiveDdlMetadata(source);
+          const reads = this.ddlReader.readSource(source);
+          if (!reads) throw new DataSourceLineageError('active DDLS source inspection limit exceeded');
+          const metadataXml = await reads.metadata;
           if (!metadataXml || metadataXml.length > MAX_GRAPH_XML_CHARS) {
             throw new DataSourceLineageError(`active DDLS metadata ${source} is empty or exceeds the input limit`);
           }
@@ -709,7 +720,7 @@ export class DataSourceBlocklistGuard {
           if (links.some((link) => asRecord(link) && attribute(asRecord(link)!, 'rel') === EXTENDED_VIEW_REL)) {
             await this.proveExtensions(source, graphSources);
           }
-          const executable = await this.readExecutableDdl(source);
+          const executable = this.executableDdl(source, await reads.text);
           const declaration = activeViewDeclaration(executable);
           if (!declaration || canonicalDataSourceName(declaration[1]!) !== entity) {
             throw new DataSourceLineageError(`active DDLS source ${source} did not declare the expected CDS entity`);
@@ -734,9 +745,7 @@ export class DataSourceBlocklistGuard {
   }
 
   /** The complete active source of one DDLS with comments and literals masked. */
-  private async readExecutableDdl(source: string): Promise<string> {
-    this.metadataRequests += 1;
-    const { source: text, statusCode } = await this.backend.readActiveDdlSource(source);
+  private executableDdl(source: string, { source: text, statusCode }: ActiveDdlText): string {
     if (statusCode !== 200 || !text || text.length > MAX_ACTIVE_DDL_SOURCE_CHARS) {
       throw new DataSourceLineageError(
         `active DDLS source ${source} requires a complete response within the input limit`,
@@ -777,9 +786,12 @@ export class DataSourceBlocklistGuard {
       if (this.inspectedExtensions.size + extensions.length > MAX_EXTENSION_SOURCES) {
         throw refuse('the extension inspection limit would be exceeded');
       }
-      for (const extension of extensions) {
+      const texts = extensions.map((extension) => {
         this.inspectedExtensions.add(extension);
-        const executable = await this.readExecutableDdl(extension);
+        return { extension, read: this.ddlReader.readText(extension) };
+      });
+      for (const { extension, read } of texts) {
+        const executable = this.executableDdl(extension, await read);
         checkExtensionGrammar(executable, base, extension, kind);
         assertFunctionCalls(extension, executable, executable);
       }

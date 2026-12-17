@@ -369,7 +369,6 @@ describe('catalog replacement policy through the real client', () => {
       reason: expect.stringContaining('extension outside the SQL graph'),
     });
     expect(appPosts()).toHaveLength(0);
-    expect(mockFetch.mock.calls.some(([url]) => String(url).includes('/source/main'))).toBe(false);
   });
 
   it('refuses a CDS graph whose DDLS URI does not identify its node', async () => {
