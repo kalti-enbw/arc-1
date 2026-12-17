@@ -1,8 +1,9 @@
 /** Explicit, uncached source snapshots for optimistic write preconditions. */
+
 import type { AdtClient } from '../adt/client.js';
 import { AdtSafetyError } from '../adt/errors.js';
-import { checkOperation, OperationType } from '../adt/safety.js';
 import { sourceHash } from '../adt/source-precondition.js';
+import { readSource } from '../adt/source-read.js';
 import { isTablesEndpointAvailable } from './feature-cache.js';
 import { resolveIncludeGroupForMutation } from './include-group.js';
 import {
@@ -17,7 +18,7 @@ import { errorResult, type ToolResult, textResult, toolJson } from './shared.js'
 
 const TYPES = new Set(['PROG', 'INCL', 'CLAS', 'INTF', 'FUNC', 'DDLS', 'DCLS', 'BDEF', 'SRVD', 'DDLX', 'TABL']);
 /** Types whose exact-text replacement (`edit_content`) is supported. TABL covers its slash forms. */
-const EDIT_CONTENT_TYPES = new Set(['PROG', 'INCL', 'TABL']);
+const EDIT_CONTENT_TYPES = new Set(['PROG', 'INCL', 'TABL', 'FUNC']);
 export const supportsEditContent = (type: string): boolean => EDIT_CONTENT_TYPES.has(canonicalTablType(type));
 const CLASS_EDITS = new Set([
   'edit_method',
@@ -121,7 +122,6 @@ export async function readEditableSource(
   } else {
     url = include ? classIncludeUrl(name, include) : sourceUrlForType(type, name);
   }
-  checkOperation(client.safety, OperationType.Read, 'GetEditableSource');
-  const { body: source } = await client.http.get(url, { 'Cache-Control': 'no-cache' });
+  const { body: source } = await readSource(client.http, client.safety, url);
   return textResult(toolJson({ source, sourceHash: sourceHash(source) }));
 }
