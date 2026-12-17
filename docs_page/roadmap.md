@@ -67,7 +67,7 @@ sequence.
 |---|---|---:|---:|---|---|
 | [ARCH-01](#arch-01) | Discovery-driven endpoint routing | P1 | M | Needs research | Architecture |
 | [ARCH-02](#arch-02) | Server-driven source-state version verification | P3 | S | Ready | Architecture |
-| [FEAT-59](#feat-59) | Embeddable multi-tenant server API | P3 | L | Implementing (#1321) | Architecture |
+| [FEAT-59](#feat-59) | Stable API for isolated tenants in embedded hosts | P3 | L | Revisit on trigger | Architecture |
 | [FEAT-93](#feat-93) | Broader pinned PP mutation capabilities | P2 | L | Implementing (ADR-0011) | Architecture |
 | [SEC-16](#sec-16) | Client ID Metadata Documents (CIMD / SEP-991) | P1 | XL | Parked proposal | Auth / Compatibility |
 | [SEC-15](#sec-15) | Durable DCR signing-key lifecycle | P2 | L | Needs research | Auth / Operations |
@@ -78,7 +78,7 @@ sequence.
 | [COMPAT-28](#compat-28) | Prove extended CDS view lineage under the data-source blocklist | P2 | M | Needs research | Compatibility |
 | [COMPAT-16](#compat-16) | API-release directory cleanup | P2 | S | Needs research | Compatibility |
 | [COMPAT-17](#compat-17) | Direct package browser release coverage | P2 | S | Needs research | Compatibility |
-| [COMPAT-18](#compat-18) | ADT reads after a cached miss on 7.50 | P2 | S | Needs research | Compatibility |
+| [COMPAT-18](#compat-18) | Remaining cached source and metadata misses on 7.50 | P2 | S | Needs research | Compatibility |
 | [COMPAT-19](#compat-19) | Remaining BTP IDE navigation qualification | P1 | S | Needs environment | Compatibility |
 | [COMPAT-20](#compat-20) | Canonical ADT editor identity for AI edits | P2 | M | Needs research | Compatibility |
 | [COMPAT-21](#compat-21) | Eclipse Copilot links and exact project selection | P2 | M | Needs research | Compatibility |
@@ -94,7 +94,7 @@ sequence.
 | [SEC-28](#sec-28) | Expected SAP target pin (system, client, user) | P3 | S | Needs research | Security |
 | [SEC-19](#sec-19) | Registered agent identity and downstream tool scopes | P2 | L | Needs research | Auth / Security |
 | [SEC-23](#sec-23) | Local SAML bearer: wider validation | P2 | M | Experimental | Auth / Security |
-| [SEC-30](#sec-30) | Client certificates for direct SAP HTTPS | P3 | M | Revisit on trigger | Auth / Security |
+| [SEC-30](#sec-30) | Client certificates for the standalone server's direct SAP HTTPS | P3 | M | Revisit on trigger | Auth / Security |
 | [SEC-24](#sec-24) | Certificate pinning for direct SAP connections | P3 | M | Revisit on trigger | Security |
 | [SEC-25](#sec-25) | Per-user package list for OIDC identities | P3 | M | Revisit on trigger | Auth / Security |
 | [SEC-26](#sec-26) | Per-user action restrictions from an XSUAA attribute | P2 | M | Needs research | Auth / Security |
@@ -104,7 +104,7 @@ sequence.
 | [FEAT-03](#feat-03) | Enhancement authoring beyond BAdI implementations | P2 | L | Needs research | ABAP authoring |
 | [FEAT-85](#feat-85) | Set the ABAP language version of packages and objects | P1 | M | Needs research | ABAP authoring |
 | [FEAT-108](#feat-108) | Create RAP service definition extensions | P2 | M | Needs research | ABAP authoring |
-| [FEAT-101](#feat-101) | Business configuration generator (`smbc`) | P2 | M | Needs research | ABAP authoring |
+| [FEAT-101](#feat-101) | Business configuration generator (`smbc`): 7.58 and BTP runs | P2 | S | Needs research | ABAP authoring |
 | [FEAT-102](#feat-102) | Generator listing and further SAP generators | P3 | M | Needs research | ABAP authoring |
 | [FEAT-05](#feat-05) | Safe rename and extract refactorings | P3 | L | Needs research | Developer workflow |
 | [FEAT-21](#feat-21) | ABAP F1 documentation | P3 | S | Needs research | Developer workflow |
@@ -194,25 +194,20 @@ document the limits of separate GETs. Qualify other types before enabling them. 
 [routing evidence](https://github.com/arc-mcp/arc-1/blob/main/docs/plans/completed/2026-09-25-server-driven-generic-routing.md).
 
 <a id="feat-59"></a>
-### FEAT-59 — Embeddable multi-tenant server API
+### FEAT-59 — Stable API for isolated tenants in embedded hosts
 
-- **Priority / effort / status:** P3 / L / Implementing (#1321)
+- **Priority / effort / status:** P3 / L / Revisit on trigger
 - **Category:** Architecture
 
-**Idea.** Offer a supported library API for hosts that need to create isolated ARC-1 server
-instances with per-tenant configuration, lifecycle, and audit context.
+**Remaining gap.** Hosts that serve multiple tenants need a stable contract for isolating
+configuration, SAP sessions and audit context across tenants, including during upgrades.
+The experimental [`arc-1/embed` API](deployment.md#embedded-in-a-nodejs-host-experimental)
+provides one read-only host per SAP system with each user's own headers or client certificate
+([#1321](https://github.com/arc-mcp/arc-1/issues/1321)).
 
-**Why it remains.** Experimental multi-target HTTP routing includes scoped writes on pinned
-principal-propagation routes. Aggregate and shared-Basic routes remain read-only. This routing
-runs inside the managed server, while hosts still lack a supported API to embed isolated tenant
-instances. [Pinned write contract](multi-target-writes.md).
-
-**Resume when.** A concrete embedding customer can define lifecycle, isolation, writable-safety,
-and upgrade requirements. Keep the existing multi-target route gates in place.
-
-**First slice ([#1321](https://github.com/arc-mcp/arc-1/issues/1321)).** Experimental `arc-1/embed`:
-one host per SAP system, read-only tools, and the host supplies each calling user's own SAP
-headers. Writes, shared accounts and client certificates can follow as optional capabilities.
+**Resume when.** A team using the read-only API can describe a tenant lifecycle or upgrade
+requirement it cannot meet with separate hosts. Evaluate writes, shared accounts, data preview
+and free SQL in separate proposals, as [agreed in #1321](https://github.com/arc-mcp/arc-1/issues/1321#issuecomment-7476205286).
 
 <a id="feat-93"></a>
 ### FEAT-93 — Broader pinned PP mutation capabilities
@@ -474,7 +469,7 @@ completeness. See [#1065](https://github.com/arc-mcp/arc-1/issues/1065),
 [the implementation plan](https://github.com/arc-mcp/arc-1/blob/main/docs/plans/2026-10-22-direct-package-browser.md).
 
 <a id="compat-18"></a>
-### COMPAT-18 — ADT reads after a cached miss on 7.50
+### COMPAT-18 — Remaining cached source and metadata misses on 7.50
 
 - **Priority / effort / status:** P2 / S / Needs research
 - **Category:** Compatibility
@@ -486,6 +481,9 @@ completeness. See [#1065](https://github.com/arc-mcp/arc-1/issues/1065),
 The [7.50 program retest](https://github.com/arc-mcp/arc-1/blob/main/docs/research/2026-12-01-prog-inactive-package-lookup.md) verified
 that a `PROG` can have saved source while the default package metadata URL still returns 404.
 ARC-1 now uses native inactive metadata to verify the program package in this case.
+For a versionless `CLAS` test include miss, ARC-1 checks the parent include list before reading
+`?version=inactive`. On 7.50 SP02 this recovered the saved draft and the activated source
+while the first URL still returned 404. If both URLs have cached misses, the edit is refused.
 
 **Remaining gap.** A prior miss on the source URL itself can still delay a program source read.
 Other object families, including message classes, can still receive repeated metadata 404s.
@@ -759,14 +757,14 @@ session reuse must remain tied to a verified user and credential lifetime, accou
 and revocation, and never cross users or fall back to `SAP_USER`.
 
 <a id="sec-30"></a>
-### SEC-30 — Client certificates for direct SAP HTTPS
+### SEC-30 — Client certificates for the standalone server's direct SAP HTTPS
 
 - **Priority / effort / status:** P3 / M / Revisit on trigger
 - **Category:** Auth / Security
 
-sapcli can use a certificate and private key for outbound HTTPS. ARC-1 already supports managed principal propagation through Cloud Connector. A client certificate supplied to a direct connection would introduce a separate SAP identity and key lifecycle. [sapcli implementation](https://github.com/jfilak/sapcli/commit/858d6a6), [ARC-1 enterprise authentication](enterprise-auth.md).
+The experimental `arc-1/embed` API presents a client certificate that its host supplies for each user's SAP login ([#1321](https://github.com/arc-mcp/arc-1/issues/1321)). The remaining gap is the standalone server (stdio, HTTP), which has no option for a certificate on its direct SAP connection. sapcli can use a certificate and private key for outbound HTTPS. ARC-1 already supports managed principal propagation through Cloud Connector. A certificate configured on the server would introduce a separate SAP identity and key lifecycle. [sapcli implementation](https://github.com/jfilak/sapcli/commit/858d6a6), [ARC-1 enterprise authentication](enterprise-auth.md).
 
-**Resume when.** A direct-connect deployment requires certificate authentication and can supply a test identity, trust chain and rotation procedure. Demonstrate which SAP user the certificate maps to through renewal and expiry. Qualify per-user isolation in the intended deployment before adding configuration.
+**Resume when.** A standalone direct-connect deployment requires certificate authentication and can supply a test identity, trust chain and rotation procedure. Demonstrate which SAP user the certificate maps to through renewal and expiry. Qualify per-user isolation in the intended deployment before adding configuration.
 
 <a id="sec-24"></a>
 ### SEC-24 — Certificate pinning for direct SAP connections
@@ -1259,16 +1257,16 @@ SAP BTP ABAP Environment records SIA1 catalogs, SIA6 apps and SIA7 catalog membe
 **Resume with.** Capture a nonempty tag-value list and a populated OData V4 sub-object response from the Eclipse wizard. Decide which verified choices can be explained in an existing error hint and which need a selector.
 
 <a id="feat-101"></a>
-### FEAT-101 — Business configuration generator (`smbc`)
+### FEAT-101 — Business configuration generator (`smbc`): 7.58 and BTP runs
 
-- **Priority / effort / status:** P2 / M / Needs research
+- **Priority / effort / status:** P2 / S / Needs research
 - **Category:** ABAP authoring
 
-**Idea.** Extend `SAPWrite(action="generate")` to SAP's maintenance-object generator `smbc`, which builds a Fiori table-maintenance app (SMBC, TOBJ, draft tables, CDS views, access controls, behaviors, service) for a customizing table.
+**Idea.** Verify `SAPWrite(action="generate", generator="smbc")` on BTP ABAP Environment and investigate support on SAP_BASIS 7.58.
 
-**Why it remains.** The first version covers only the two RAP service generators. Closed PR [#1122](https://github.com/arc-mcp/arc-1/pull/1122) ran `smbc` on SAP_BASIS 8.16 (24 objects, 34 s) and found that a run without `corrNr` landed on another open request of the user, that the transport object appears as `<name>T` in TADIR, that the run adds `SUSH`, `STOB` and `G4BA` objects the preview omits, and that the input has an `overwriteExistingObjects` flag. On 8.16 that flag also decides SAP's own existence check, and SAP's error path tries to delete the generated app before failing (`CL_MBC_GENERATOR`), so a partial failure behaves differently from the RAP service generators. On 7.58 the generator lives under `/sap/bc/adt/bct/generators/smbc` with other media types and was never run.
+**Why it remains.** `smbc` ran on 8.16 only. BTP lists it under the same root `/sap/bc/adt/bct/generators/ui/smbc`, so ARC-1 admits it there, but no BTP run confirmed the contract (for example under which URI the transport object answers). On 7.58 the feed lists it under `/sap/bc/adt/bct/generators/smbc` with other media types, and it was never run there, so ARC-1 refuses that root. Closed PR [#1122](https://github.com/arc-mcp/arc-1/pull/1122) listed it as supported on 7.58 and was refused on its `schema` link.
 
-**Resume with.** Capture a 7.58 run on a disposable customizing table, add `smbc` to the generator table in `src/adt/service-generator.ts` with its own path root, pin `overwriteExistingObjects=false`, extend the read-back for the `T` suffix and the extra `STOB` objects, and test a partial failure and SAP's cleanup before enabling it. Evidence: [research note](https://github.com/arc-mcp/arc-1/blob/main/docs/research/2026-11-22-rap-service-generators.md).
+**Resume with.** A BTP `smbc` run in a `ZLOCAL` subpackage with read-back of every object. For 7.58: capture a run on a disposable customizing table (proposal, validation, preview with its operation marker, run and the transport object's name on the request), add the root to `PATH_PREFIXES` in `src/adt/service-generator.ts` and 7.58 fixtures to `tests/unit/handlers/generate-service.test.ts`. Evidence: [research note](https://github.com/arc-mcp/arc-1/blob/main/docs/research/2026-12-02-smbc-generator.md).
 
 <a id="feat-102"></a>
 ### FEAT-102 — Generator listing and further SAP generators

@@ -1,4 +1,5 @@
 import { extensionReadProperties } from './extension-input.js';
+import { messageClassToolFields } from './message-class-input.js';
 
 /** Intent-based tool schemas; BTP omits classic object types and adjusts descriptions. */
 
@@ -20,7 +21,7 @@ import { SAPDIAGNOSE_ADDITIONAL_INPUTS } from './diagnose-fields.js';
 import { dumpFiltersJson } from './dump-filter-inputs.js';
 import * as FuncProcessing from './function-processing.js';
 import { getHyperfocusedToolDefinition } from './hyperfocused.js';
-import { CLASS_WRITE_INCLUDES } from './object-types.js';
+import { SAPWRITE_INCLUDES } from './object-types.js';
 import { createQueryDefinition } from './query-tool.js';
 import { addLiveRelationsDefinition } from './relation-tool.js';
 import {
@@ -40,6 +41,7 @@ import {
   SAPWRITE_TYPES_BTP,
   SAPWRITE_TYPES_ONPREM,
 } from './tool-registry.js';
+import * as Transport from './transport-input.js';
 import { BATCH_CREATE_MAX_OBJECTS } from './write/batch-results.js';
 
 /** MCP tool behavior annotations (a subset of the spec; all optional, all advisory hints). */
@@ -150,19 +152,13 @@ const SAPSEARCH_DESC_BTP =
   "Tips: On BTP, focus on classes (CL_*), interfaces (IF_*), CDS views (I_*), and custom Z/Y objects.\n\nNote: Searches object names only (classes, CDS views, etc.) — field/column names are not searchable here. To find fields by name, use SAPRead(type='DDLS', include='elements') for CDS views.";
 
 // ─── SAPTransport ───────────────────────────────────────────────────
-const SAPTRANSPORT_DESC_ONPREM =
-  'Manage CTS transport requests (SE09/SE10). Actions: list (current user, modifiable), get (tasks + objects), ' +
-  'create (Workbench K or Customizing W; optional target), ' +
-  'release, delete, remove_object (keep the request), reassign (change owner), release_recursive (tasks then parent), ' +
-  'check (does a package need a transport — type, name, package), history (legacy name: current object lock plus assignment candidates — type, name; not complete transport history; read-only, no write scope needed). ' +
-  'IDs look like A4HK900123. Status: D/L=modifiable, O/P=releasing, R/N=released.';
-
+const SAPTRANSPORT_DESC =
+  'Manage CTS requests (SE09/SE10). List, inspect, diff, create (Workbench K or Customizing W), change or release requests. ' +
+  'Read-only history shows the current object lock plus assignment candidates, not complete transport history. ';
+const SAPTRANSPORT_DESC_ONPREM = `${SAPTRANSPORT_DESC}Status: D/L=modifiable, O/P=releasing, R/N=released.`;
 const SAPTRANSPORT_DESC_BTP =
-  'Manage transport requests (BTP ABAP Environment, SE09/SE10). Actions: list (current user, modifiable), get (tasks + objects), ' +
-  'create (Workbench K or Customizing W; optional target), ' +
-  'release, delete, remove_object (keep the request), reassign (change owner), release_recursive (tasks then parent), ' +
-  'check (does a package need a transport — type, name, package), history (legacy name: current object lock plus assignment candidates — type, name; not complete transport history; read-only). ' +
-  'On BTP, release triggers a gCTS push to the software-component Git repo; import is via Manage Software Components / cTMS, not this tool.';
+  SAPTRANSPORT_DESC +
+  'On BTP, release pushes to the software-component Git repo via gCTS. Import via Manage Software Components or cTMS.';
 
 // ─── SAPManage ──────────────────────────────────────────────────────
 const SAPMANAGE_DESC_ONPREM =
@@ -209,9 +205,6 @@ const SAPMANAGE_ACTIONS_WRITE = [
   'flp_delete_catalog',
   'set_api_state',
 ];
-
-const SAPTRANSPORT_ACTIONS_READ = ['list', 'get', 'diff', 'check', 'history', 'layers', 'targets'];
-const SAPTRANSPORT_ACTIONS_WRITE = ['create', 'release', 'delete', 'remove_object', 'reassign', 'release_recursive'];
 
 const SAPGIT_ACTIONS_READ = ['list_repos', 'whoami', 'config', 'branches', 'history', 'objects', 'check'];
 const SAPGIT_ACTIONS_WRITE = [
@@ -443,7 +436,7 @@ export function getToolDefinitions(
             type: 'string',
             description:
               'SRVB: service_info = URL, entity sets. TABL: indexes. CLAS: omit include or use main for global class; definitions/implementations are local helpers; macros/testclasses as named. Explicit include wins. ' +
-              'DDLS: elements returns field catalog (keys, aliases, associations, types). VERSIONS CLAS: selects include history. BSP: case-sensitive path; name also accepts APP/path.' +
+              'DDLS: elements returns field catalog (keys, aliases, associations, types). VERSIONS CLAS: selects include history. BSP: case-sensitive path; name also accepts APP/path. SFPF: layout=XDP, schema=XSD (v1).' +
               ' TRAN: transaction_definition = active native JSON. Send only type, name, include.' +
               (btp ? '' : ' TEXT_ELEMENTS: symbols|selections|headings; omit for pool (CLAS: symbols).'),
           },
@@ -627,7 +620,7 @@ export function getToolDefinitions(
               'edit_method: replace a single method body — the token-cheap path for class edits. ' +
               (btp
                 ? ''
-                : 'PROG/INCL: edit_unit replaces a FORM/MODULE; add_unit appends one; edit_content (also TABL) replaces one exact match and requires expectedSourceHash. ') +
+                : 'PROG/INCL: edit_unit replaces a FORM/MODULE; add_unit appends one; edit_content (also TABL, FUNC) replaces one exact match and requires expectedSourceHash. ') +
               'batch_create: create and activate many objects in one call; order is preserved, so list dependencies first. ' +
               'Class surgery (CLAS, all on /source/main unless noted): edit_class_definition replaces the global DEFINITION block — or a class-local include when include= is set — and refuses a diff that would leave the class non-activatable; ' +
               'add_method inserts a METHODS clause plus an empty IMPL stub (abstract=true skips the stub); ' +
@@ -638,7 +631,7 @@ export function getToolDefinitions(
               (btp
                 ? ' edit_text_symbols: replace CLAS symbols (@MaxLength:NN\\nNNN=text; blank-line separated). Read first with SAPRead CLAS include=text_symbols; source="" clears the pool. Activates texts only.'
                 : ' edit_text_symbols: replace a CLAS/PROG/FUGR textpool part; read first, retain other entries. source="" clears it.') +
-              " generate: SAP's generator builds a whole RAP OData service (CDS, BDEF, class, SRVD, SRVB) from a table: type=TABL, name, generator; always dryRun=true first and show the user; source=JSON renames.",
+              ' generate: SAP generator builds RAP OData service (CDS, BDEF, class, SRVD/SRVB) from a table, smbc +SMBC/TOBJ: type=TABL, name, generator; always dryRun=true first, show the user; source=JSON renames.',
           },
           type: {
             type: 'string',
@@ -667,9 +660,9 @@ export function getToolDefinitions(
           },
           include: {
             type: 'string',
-            enum: CLASS_WRITE_INCLUDES,
+            enum: SAPWRITE_INCLUDES,
             description:
-              'CLAS-ONLY. Do NOT send unless type=CLAS AND action is update / edit_method / edit_class_definition. OMIT it entirely for every other type and for delete / batch_create / add_method / edit_method_signature / delete_method / change_method_visibility (those use /source/main). Targets a class-local include: definitions (CCDEF), implementations (CCIMP), macros, testclasses. edit_method auto-detects it from the method specifier (lhc_*/lcl_* → implementations, ltc_* → testclasses), so you rarely pass it; use include=testclasses to create a new local test class. Whole-include writes auto-create a missing include and produce an inactive draft (read with SAPRead version="inactive" before activation).',
+              'SFPF update: include=layout uploads source as UTF-8 XDP. CLAS-ONLY includes: definitions, implementations, macros, testclasses for update / edit_method / edit_class_definition. edit_method auto-detects the include; whole-include updates can create a missing include (read version="inactive" before activation). Do NOT send include for other actions or types. OMIT it entirely for change_method_visibility and other /source/main operations.',
           },
           ...(btp
             ? { textPart: { type: 'string', enum: ['symbols'] } }
@@ -737,7 +730,7 @@ export function getToolDefinitions(
             description:
               'Preview, no write. Source update/class/procedural edits: no lock; returns diff, checks, sourceHash, resultHash; to write it, repeat without dryRun plus expectedSourceHash, expectedResultHash. RAP generation, SKTD: report only.',
           },
-          generator: { type: 'string', enum: ['ui-service', 'webapi-service'] }, // generate
+          generator: { type: 'string', enum: ['ui-service', 'webapi-service', 'smbc'] }, // generate
           description: {
             type: 'string',
             description: 'Object description for create (default: name). Max 60 chars for most types.',
@@ -796,24 +789,7 @@ export function getToolDefinitions(
           setGetParameter: { type: 'string', description: 'DTEL: SET/GET parameter ID' },
           defaultComponentName: { type: 'string', description: 'DTEL: default component name' },
           changeDocument: { type: 'boolean', description: 'DTEL: enable change document flag' },
-          messages: {
-            type: 'array',
-            description: 'MSAG: create; update merges by number',
-            items: {
-              type: 'object',
-              properties: {
-                number: { type: 'string', pattern: '^\\d{1,3}$' },
-                shortText: { type: 'string', description: 'Short text with &1, &2 placeholders' },
-              },
-              required: ['number', 'shortText'],
-            },
-          },
-          deleteMessages: {
-            type: 'array',
-            maxItems: 1000,
-            items: { type: 'string', pattern: '^\\d{1,3}$' },
-            description: 'MSAG update: existing numbers to delete.',
-          },
+          ...messageClassToolFields(btp),
           parameters: {
             type: 'array',
             description:
@@ -882,8 +858,7 @@ export function getToolDefinitions(
           },
           checkBeforeWrite: {
             type: 'boolean',
-            description:
-              'Override server check-before-write (default off). When true, runs a SAP syntax check and appends diagnostics to the response — the write is NOT blocked. Off by default (adds a round-trip; intermediate refactor writes legitimately trip transient dependency errors). Activation remains the definitive check.',
+            description: `Override server check-before-write (default off). If true, ${btp ? 'update and edit_method' : 'update, edit_method, edit_unit, add_unit and edit_content'} run a SAP syntax check and report the outcome: passed, errors/warnings, or not confirmed with reason. Other actions/paths report "not run". Never blocks the write; activation is definitive.`,
           },
           refObjectType: {
             type: 'string',
@@ -933,8 +908,7 @@ export function getToolDefinitions(
                   description: 'Object-specific transport request. Overrides top-level transport for this item.',
                 },
                 ...(btp ? {} : FuncProcessing.FUNCTION_MODULE_BATCH_TOOL_PROPERTIES),
-                // DDIC metadata fields (DOMA/DTEL/TTYP/MSAG/SRVB) mirror the top-level SAPWrite
-                // params 1:1 — descriptions omitted here to keep the tools/list payload small (#520).
+                // Batch DDIC fields omit descriptions (#520) and per-call MSAG language.
                 dataType: { type: 'string' },
                 ...TABLE_TYPE_BATCH_TOOL_PROPERTIES,
                 ...TABLE_TYPE_DIMENSION_TOOL_PROPERTIES,
@@ -974,7 +948,7 @@ export function getToolDefinitions(
                   type: 'array',
                   items: {
                     type: 'object',
-                    properties: { number: { type: 'string' }, shortText: { type: 'string' } },
+                    properties: { number: { type: 'string' }, shortText: { type: 'string', maxLength: 73 } },
                     required: ['number', 'shortText'],
                   },
                 },
@@ -1600,12 +1574,11 @@ export function getToolDefinitions(
     },
   });
 
-  // Transport reads stay available; writes also require transports scope + allowTransportWrites.
   if (config.featureTransport !== 'off') {
-    const sapTransportActions =
-      config.allowWrites && config.allowTransportWrites
-        ? [...SAPTRANSPORT_ACTIONS_READ, ...SAPTRANSPORT_ACTIONS_WRITE]
-        : SAPTRANSPORT_ACTIONS_READ;
+    const sapTransportActions: string[] = [...Transport.transportReadActions];
+    const canWrite = config.allowWrites && config.allowTransportWrites;
+    if (canWrite) sapTransportActions.push(...Transport.transportWriteActions);
+    if (canWrite && !btp) sapTransportActions.push(...Transport.attributeActions);
     tools.push({
       name: 'SAPTransport',
       description: btp ? SAPTRANSPORT_DESC_BTP : SAPTRANSPORT_DESC_ONPREM,
@@ -1616,24 +1589,21 @@ export function getToolDefinitions(
             type: 'string',
             enum: sapTransportActions,
             description:
-              "list: show transports (defaults to current user, modifiable only). Pass summary=true for a headers-only overview that omits each transport's object lists (keeps an objectCount) — far cheaper when many transports are open. " +
-              'get: fetch transport details including tasks and objects. ' +
+              'list: current user, modifiable by default. get: tasks and objects. ' +
               'diff: source review. Released requests need attributed snapshots; open requests use active source, never drafts. baselineStatus: prior-revision=attributed pair; prior-revision-unverified=unattributed candidate; no-prior-snapshot=missing history, NOT creation; baseline-ambiguous=uncertain predecessor; baseline-unavailable=no comparison, NOT unchanged. Non-source gaps are explicit. Follow nextOffset; pages are not snapshots. ' +
-              'create: create a new transport request (description required). To target another system, pass target=<system | system.client | /group/> (the Transportziel / TR_TARGET, e.g. "/TRG/" or "C11"; the group and system.client forms require extended transport control to be active). For Workbench requests SAP can infer the route from the package (default $TMP). The response reports the resolved transport target; an empty target means a LOCAL request (cannot be transported onward). ' +
-              'release: release a single transport or task. ' +
-              'delete: delete a transport (use recursive=true to delete tasks first; removeLockedObjects=true to strip locked objects that otherwise block deletion with "...contains locked objects"). ' +
-              'remove_object: remove one object from a request, keeping the request — needs the full key pgmid+type+name. ' +
-              'reassign: change transport owner (use recursive=true for tasks too). ' +
-              'release_recursive: release all unreleased tasks first, then the transport itself. ' +
-              'check: check create/modify transport needs for a package/object (requires type, name, package; operation defaults to create). ' +
-              'history: inspect the current object lock and assignment candidates (legacy action name; not complete transport history; requires type, name; works without SAP_ALLOW_TRANSPORT_WRITES). ' +
-              "layers: list the transport layers this system offers (name + description + resolved target where any) — the valid values for create's transportLayer. Use this to discover a real value instead of guessing; works without SAP_ALLOW_TRANSPORT_WRITES. " +
-              "targets: list the valid transport targets (Transportziel / TR_TARGET) this system offers — the valid values for create's target. Use this to discover a real target (e.g. before create with target=). Read-only. Both report unavailability at runtime on releases that lack the value-help endpoint.",
+              'create requires description. Empty resolved target means LOCAL, no onward transport. ' +
+              'release one request/task or release_recursive (unreleased tasks first). delete removes a request/task. ' +
+              'remove_object detaches pgmid+type+name, keeping the request. reassign changes owner. ' +
+              'check: transport needs for type, name, package. history: lock and assignment candidates for type, name, not complete transport history. ' +
+              'layers and targets: read-only create value help where supported. Never guess values.',
           },
+          ...(canWrite && !btp && Transport.attributeToolFields),
           id: {
             type: 'string',
             description:
-              'Transport request ID, e.g. A4HK900123 (required for get/diff/release/delete/reassign/release_recursive/remove_object)',
+              canWrite && !btp
+                ? 'Request ID, e.g. A4HK900123 (get/diff/release/delete/reassign/release_recursive/remove_object). Attribute writes need id, attribute and value. Modify needs position from get.'
+                : 'Transport request ID, e.g. A4HK900123 (required for get/diff/release/delete/reassign/release_recursive/remove_object)',
           },
           offset: { type: 'number', description: 'diff: first object to diff (default 0).' },
           limit: { type: 'number', description: 'diff: objects per call (default 20, max 40); page with offset.' },
@@ -1651,12 +1621,12 @@ export function getToolDefinitions(
           target: {
             type: 'string',
             description:
-              'Explicit transport target (Transportziel / TR_TARGET) for create — what the user means by "create a transport with target X". Forms: a system ("C11"), system.client ("C11.021"), or target group ("/TRG/"). The group and system.client forms require extended transport control (CTC) to be active. Created via the tm:root/newrequest endpoint (the only ADT path that sets the target directly) — this needs a newer ABAP Platform / S/4HANA; SAP_BASIS 7.50 rejects it with "user action is not supported" (an ADT-stack limitation, so set the target in SE09/SE10 there instead). SAP validates the target — an unknown target is rejected. Pass the exact value the user gives; do not invent one.',
+              'create: exact Transportziel/TR_TARGET from user or targets. System (C11), system.client (C11.021) or group (/TRG/). Last two require extended transport control (CTC). SAP validates. On 7.50 use SE09/SE10 instead.',
           },
           transportLayer: {
             type: 'string',
             description:
-              'Optional Workbench transport layer. Sent as the ?transportLayer= query param to override which consolidation route — and therefore which target — SAP resolves. OMIT IT by default: SAP resolves the target from the package automatically, which is correct for almost all cases. Never invent a value — if you need a specific layer, obtain it from action="layers" or from the user. Only effective when that layer has a classic STMS consolidation route; otherwise the request is local regardless.',
+              'Workbench create: omit to infer route from package. Override only with transportLayer from layers or user. Without a classic STMS consolidation route the request stays local.',
           },
           user: { type: 'string', description: 'List user (default: current SAP user; "*" means all visible owners).' },
           status: {
@@ -1689,13 +1659,12 @@ export function getToolDefinitions(
           },
           removeLockedObjects: {
             type: 'boolean',
-            description:
-              'For delete only. Strip locked objects from each task before deleting, so a request that still holds a locked object (e.g. a deleted object\'s lingering record → HTTP 400 "...contains locked objects") can be removed.',
+            description: 'delete only: strip locked objects from tasks before deletion if they block it.',
           },
           summary: {
             type: 'boolean',
             description:
-              'diff: true omits hunks, retaining counts and evidence (same SAP reads). For list, DEFAULT true: headers-only — drops each transport\'s (and task\'s) object lists, keeping id/description/owner/status/target + objectCount; use action="get" for one in full. Pass false for full object lists (~5x larger).',
+              'diff: true omits hunks, keeps counts and evidence (same reads). list: true (default) returns headers and objectCount. Use get for details or false for all objects (~5x larger).',
           },
           maxResults: {
             type: 'number',

@@ -43,6 +43,9 @@ const MULTI_TARGET_ACTION_RULES = new Map<
       omittedProperties: new Set([
         'description',
         'pgmid',
+        'attribute',
+        'value',
+        'position',
         'target',
         'transportLayer',
         'requestType',
@@ -132,11 +135,13 @@ export function multiTargetInvocationDecision(
 // ponytail: the JSON schema has no per-action property map, so the guidance of excluded actions is listed here;
 // the pinned-surface test fails when tools.ts wording drifts.
 const EXCLUDED_GUIDANCE: ReadonlyArray<readonly [string, string]> = [
-  ['; edit_content (also TABL) replaces one exact match and requires expectedSourceHash.', '.'],
+  ['; edit_content (also TABL, FUNC) replaces one exact match and requires expectedSourceHash.', '.'],
+  [' Optional language (DE) for create or texts-only update.', ''],
   ['Required for edit_content; otherwise optional', 'Optional'],
+  [', add_unit and edit_content run', ' and add_unit run'],
   ['Whole RAP OData service for an existing table: action="generate", dryRun=true first. ', ''],
   [
-    " generate: SAP's generator builds a whole RAP OData service (CDS, BDEF, class, SRVD, SRVB) from a table: type=TABL, name, generator; always dryRun=true first and show the user; source=JSON renames.",
+    ' generate: SAP generator builds RAP OData service (CDS, BDEF, class, SRVD/SRVB) from a table, smbc +SMBC/TOBJ: type=TABL, name, generator; always dryRun=true first, show the user; source=JSON renames.',
     '',
   ],
 ];
@@ -152,6 +157,7 @@ function pruneDefinition(tool: ToolDefinition, config: ServerConfig): ToolDefini
       oldContent: _oldContent,
       newContent: _newContent,
       generator: _generator,
+      language: _language,
       ...properties
     } = tool.inputSchema.properties as Record<string, Record<string, unknown>>;
     const pruned = Object.fromEntries(

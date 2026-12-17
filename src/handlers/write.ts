@@ -3,6 +3,7 @@
 import type { AdtClient } from '../adt/client.js';
 import { AdtSafetyError } from '../adt/errors.js';
 import { isLocalIamCreateType } from '../adt/iam-definition-type.js';
+import { messageClassReadUrl } from '../adt/message-class.js';
 import { isServerDrivenObjectType } from '../adt/server-driven.js';
 import type { CachingLayer } from '../cache/caching-layer.js';
 import type { ServerConfig } from '../server/types.js';
@@ -23,6 +24,7 @@ import {
   objectUrlForType,
   sourceUrlForType,
 } from './object-types.js';
+import { withUnrunCheckNotice } from './pre-write-syntax-check.js';
 import { errorResult, type ToolResult } from './shared.js';
 import { writeApiCatalogObject } from './write/api-catalog.js';
 import {
@@ -33,7 +35,7 @@ import {
   writeActionEditMethod,
   writeActionEditMethodSignature,
 } from './write/class-surgery.js';
-import type { SapWriteContext } from './write/context.js';
+import type { PreWriteCheckState, SapWriteContext } from './write/context.js';
 import { writeActionBatchCreate, writeActionCreate } from './write/create.js';
 import { withSourcePreview } from './write/dry-run.js';
 import { writeActionGenerate } from './write/generate.js';
@@ -61,10 +63,11 @@ export async function handleSAPWrite(
 ): Promise<ToolResult> {
   const action = String(args.action ?? '');
   const type = normalizeWriteObjectType(String(args.type ?? ''));
-  const dispatch = () => dispatchWrite(client, args, config, cachingLayer, cacheSecurity, action, type);
-  return args.dryRun === true && isSourcePreviewAction(type, action)
-    ? withSourcePreview(client, type, args, dispatch)
-    : dispatch();
+  const check = { reported: false };
+  const run = () => dispatchWrite(client, args, config, cachingLayer, cacheSecurity, action, type, check);
+  const dispatch = async () => withUnrunCheckNotice(action, args.checkBeforeWrite, check, await run());
+  const preview = args.dryRun === true && isSourcePreviewAction(type, action);
+  return preview ? withSourcePreview(client, type, args, dispatch) : dispatch();
 }
 
 async function dispatchWrite(
@@ -75,6 +78,7 @@ async function dispatchWrite(
   cacheSecurity: CacheSecurityContext,
   action: string,
   type: string,
+  preWriteCheck: PreWriteCheckState,
 ): Promise<ToolResult> {
   const name = String(args.name ?? '');
   const source = String(args.source ?? '');
@@ -115,7 +119,7 @@ async function dispatchWrite(
   // Types in SDO_REGISTRY use the shared engine (POST metadata → PUT source → activate).
   if (isServerDrivenObjectType(type)) {
     if (type === 'UIAD' && (action === 'create' || action === 'update')) {
-      return writeUiad(client, action, name, args, config, cachingLayer, cacheSecurity);
+      return writeUiad(client, action, name, args, config, cachingLayer, cacheSecurity, preWriteCheck);
     }
     return handleServerDrivenObjectWrite(client, action, type, name, args, cachingLayer, cacheSecurity);
   }
@@ -227,12 +231,11 @@ async function dispatchWrite(
     invalidateInactiveList(cachingLayer, client, cacheSecurity);
   };
 
-  // Helper: enforce allowedPackages for existing objects (update/delete/edit_method/scaffold_rap_handlers).
-  // Only fetches metadata when package restrictions are configured — no extra HTTP call otherwise.
-  // Fail-closed: if the package cannot be determined from ADT metadata, refuse the write
-  // rather than silently passing through the allowlist gate.
   async function enforcePackageForExistingObject(): Promise<string | undefined> {
-    return enforceAllowedPackageForObjectUrl(client, objectUrl, `Operations on ${type} '${name}'`, undefined, {
+    // On 750 a translated MSAG can return 404 on the default GET.
+    const url =
+      type === 'MSAG' && typeof args.language === 'string' ? messageClassReadUrl(name, args.language) : objectUrl;
+    return enforceAllowedPackageForObjectUrl(client, url, `Operations on ${type} '${name}'`, undefined, {
       includeGroupHint: true,
     });
   }
@@ -253,6 +256,7 @@ async function dispatchWrite(
     lintOverride,
     preflightOverride,
     checkOverride,
+    preWriteCheck,
     objectUrl,
     srcUrl,
     invalidateWrittenObject,
