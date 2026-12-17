@@ -938,6 +938,89 @@ describe('entry-level CDS access control through the real client', () => {
     expect(supplierGraphs()).toHaveLength(2);
   });
 
+  describe('reads the search and graph of the path targets ahead', () => {
+    const ENTRY = 'I_JOURNALENTRYITEM';
+    const target = (i: number) => `I_TARGET${i}`;
+    const pause = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+    /** An entry whose condition reads `count` path targets, each over a table of its own. */
+    function targetsClient(count: number, blocked: string[]) {
+      const numbers = Array.from({ length: count }, (_, i) => i);
+      const leaf = (i: number): AcmNode => ({
+        path: 'PATHVIEW',
+        aspect: 'PFCG_AUTH',
+        op: '?=',
+        cond: `( _T${i}.AUTHORIZATIONGROUP ) ?= ASPECT PFCG_AUTH( F_BKPF_BEK, BRGRU, ACTVT = '03' )`,
+      });
+      const tables = acmTables(ENTRY, [{ logic: 'AND', arity: count }, ...numbers.map(leaf)]);
+      tables.DD08B = numbers.map((i) => dd08b(ENTRY, `_T${i}`, target(i)));
+      const graphs = Object.fromEntries(numbers.map((i) => [target(i), entityGraph(target(i), `ZTAB${i}`)]));
+      return dclClient(ENTRY, entityGraph(ENTRY, 'ACDOCA'), blocked, tables, 200, graphs);
+    }
+    /** Delay the searches and graphs of the targets; returns their order of start and the highest overlap. */
+    function trace(c: ReturnType<typeof client>, delay: (name: string) => number = () => 1) {
+      const seen = { reads: [] as string[], now: 0, peak: 0 };
+      const slow = async <T>(kind: string, name: string, read: () => Promise<T>) => {
+        if (!name.startsWith('I_TARGET')) return read();
+        seen.reads.push(`${kind} ${name}`);
+        seen.peak = Math.max(seen.peak, ++seen.now);
+        await pause(delay(name));
+        seen.now--;
+        return read();
+      };
+      const search = vi.mocked(c.searchObject).getMockImplementation()!;
+      vi.mocked(c.searchObject).mockImplementation((name, max) => slow('search', name, () => search(name, max)));
+      const fallback = mockFetch.getMockImplementation()!;
+      mockFetch.mockImplementation((url: string, opts: RequestInit) => {
+        const ddls = String(url).includes('/graphdata') ? new URL(String(url)).searchParams.get('ddlsourceName') : null;
+        return slow('graph', ddls ?? '', () => fallback(url, opts));
+      });
+      return seen;
+    }
+    const query = (c: ReturnType<typeof client>) => c.runQuery(`SELECT * FROM ${ENTRY}`, 1);
+
+    it('at most five at a time and each one once', async () => {
+      const c = targetsClient(7, ['USR02']);
+      const seen = trace(c);
+      await expect(query(c)).resolves.toBeDefined();
+      expect(seen.peak).toBe(5);
+      const expected = [0, 1, 2, 3, 4, 5, 6].flatMap((i) => [`search ${target(i)}`, `graph ${target(i)}`]);
+      expect([...seen.reads].sort()).toEqual(expected.sort());
+    });
+
+    it('and refuses for the first target of the condition, not for the read that ends first', async () => {
+      const c = targetsClient(3, ['ZTAB0', 'ZTAB2']);
+      trace(c, (name) => (name === target(0) ? 20 : 0));
+      await expect(query(c)).rejects.toMatchObject({
+        code: 'DATA_SOURCE_BLOCKED',
+        matchedSource: 'ZTAB0',
+        sourcePath: [ENTRY, '_T0', target(0), 'ZTAB0'],
+      });
+      expect(appPosts()).toHaveLength(0);
+    });
+
+    it('and starts no read after a refusal', async () => {
+      const c = targetsClient(12, ['ZTAB0']);
+      const seen = trace(c, (name) => (name === target(0) ? 0 : 5));
+      await expect(query(c)).rejects.toMatchObject({ matchedSource: 'ZTAB0' });
+      const started = seen.reads.length;
+      expect(seen.now).toBe(0);
+      expect(started).toBeLessThan(24);
+      await pause(20);
+      expect(seen.reads).toHaveLength(started);
+    });
+
+    it('but not those of a target that is blocked itself', async () => {
+      const c = targetsClient(3, [target(1)]);
+      const seen = trace(c);
+      await expect(query(c)).rejects.toMatchObject({
+        code: 'DATA_SOURCE_BLOCKED',
+        sourcePath: [ENTRY, '_T1', target(1)],
+      });
+      expect(seen.reads).toContain(`search ${target(0)}`);
+      expect(seen.reads.filter((read) => read.endsWith(target(1)))).toEqual([]);
+    });
+  });
+
   // pfcg_auth only checks the caller's own authorizations; blocking the user master does not block it.
   it.each(['USR04', 'UST12'])('allows a pfcg_auth entry condition while %s is blocked', async (table) => {
     const [root, xml, nested] = shapes[0];

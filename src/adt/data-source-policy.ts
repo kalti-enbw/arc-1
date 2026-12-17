@@ -537,8 +537,35 @@ export class DataSourceBlocklistGuard {
   }
 
   private async resolveDirectSource(name: string): Promise<ResolvedDirectDataSource> {
-    this.metadataRequests += 1;
-    return identifyDirectSource(name, await this.backend.searchObject(canonicalDataSourceName(name), 100));
+    const requested = canonicalDataSourceName(name);
+    const search = () => this.backend.searchObject(requested, 100);
+    return identifyDirectSource(name, await this.ddlReader.once(`search ${requested}`, search));
+  }
+
+  /**
+   * Start the search and the dependency graph of entities whose lineage is proven next. Only the reads
+   * overlap: the proofs run one by one and a failed read surfaces there. A blocked entity is not read.
+   */
+  private readAhead(entities: string[]): void {
+    const blocked = new Set(this.blockedSources.map((name) => canonicalDataSourceName(name)));
+    const start = async (entity: string) => {
+      if (blocked.has(canonicalDataSourceName(entity))) return;
+      const resolved = await this.resolveDirectSource(entity);
+      if (resolved.kind !== 'cds' || blocked.has(resolved.ddlSource)) return;
+      await this.readGraphXml(resolved.ddlSource, this.backend.dependencyGraphAccept() ?? GRAPH_V3_ACCEPT);
+    };
+    for (const entity of entities) start(entity).catch(() => undefined);
+  }
+
+  /** The dependency graph response of one DDLS source, read once per request and media type. */
+  private readGraphXml(ddlSource: string, accept: string): Promise<string> {
+    const params = new URLSearchParams({ ddlsourceName: ddlSource });
+    // Metrics add roughly 40% payload without changing topology, and authorization only needs
+    // topology. Live-verified: the v3 media type returns 406 on SAP_BASIS 750, which is what
+    // drives the element-info fallback in readCdsDependencyGraph.
+    if (/SQLDependencyModel/i.test(accept)) params.set('addMetrics', 'false');
+    const path = `${CDS_DEPENDENCY_GRAPH_PATH}?${params.toString()}`;
+    return this.ddlReader.once(`graph ${accept} ${path}`, () => this.backend.readDependencyGraph(path, accept));
   }
 
   private async proveTableEntity(name: string): Promise<CdsDependencyNode> {
@@ -807,6 +834,7 @@ export class DataSourceBlocklistGuard {
     } catch (error) {
       throw refuse(error instanceof AccessControlRuntimeError ? error.message : safeLineageFailureReason(error));
     }
+    this.readAhead(targets.map((target) => target.entity));
     for (const target of targets) {
       const label = { mapping: 'PFCG mapping', configuration: 'DCL function', path: 'association path' }[
         target.origin ?? 'path'
@@ -824,19 +852,10 @@ export class DataSourceBlocklistGuard {
   }
 
   private async readCdsDependencyGraph(ddlSource: string, entry: boolean): Promise<CdsDependencyNode> {
-    const collection = CDS_DEPENDENCY_GRAPH_PATH;
     const requestGraph = async (accept: string): Promise<CdsDependencyNode> => {
-      const params = new URLSearchParams({ ddlsourceName: ddlSource });
-      // Metrics add roughly 40% payload without changing topology, and authorization only needs
-      // topology. Live-verified: the v3 media type returns 406 on SAP_BASIS 750, which is what
-      // drives the element-info fallback below.
-      if (/SQLDependencyModel/i.test(accept)) params.set('addMetrics', 'false');
-      this.metadataRequests += 1;
       let graph: CdsDependencyNode;
       try {
-        graph = await this.parseProvenGraph(
-          await this.backend.readDependencyGraph(`${collection}?${params.toString()}`, accept),
-        );
+        graph = await this.parseProvenGraph(await this.readGraphXml(ddlSource, accept));
       } catch (error) {
         if (
           !(error instanceof AdtApiError) ||
@@ -854,7 +873,7 @@ export class DataSourceBlocklistGuard {
     const discoveredAccept = this.backend.dependencyGraphAccept();
     if (discoveredAccept) return requestGraph(discoveredAccept);
     try {
-      return await requestGraph('application/vnd.sap.adt.ddl.SQLDependencyModel.v3+xml');
+      return await requestGraph(GRAPH_V3_ACCEPT);
     } catch (error) {
       if (!(error instanceof AdtApiError) || ![406, 415].includes(error.statusCode)) throw error;
       return requestGraph('application/vnd.sap.adt.elementinfo+xml');
@@ -864,6 +883,7 @@ export class DataSourceBlocklistGuard {
 
 /** Endpoint the SQL dependency graph is served from. */
 export const CDS_DEPENDENCY_GRAPH_PATH = '/sap/bc/adt/ddic/ddl/dependencies/graphdata';
+const GRAPH_V3_ACCEPT = 'application/vnd.sap.adt.ddl.SQLDependencyModel.v3+xml';
 
 function asRecord(value: unknown): Record<string, unknown> | undefined {
   return value && typeof value === 'object' && !Array.isArray(value) ? (value as Record<string, unknown>) : undefined;
