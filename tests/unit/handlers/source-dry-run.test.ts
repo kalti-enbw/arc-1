@@ -6,7 +6,7 @@ import { mockResponse } from '../../helpers/mock-fetch.js';
 import { createClient, mockFetch } from './setup-undici-mock.js';
 
 const { handleToolCall } = await import('../../../src/handlers/dispatch.js');
-const { resetCachedFeatures } = await import('../../../src/handlers/feature-cache.js');
+const { resetCachedFeatures, setCachedFeatures } = await import('../../../src/handlers/feature-cache.js');
 
 const config = { ...DEFAULT_CONFIG, abapRelease: '758' };
 const classPath = '/sap/bc/adt/oo/classes/ZDRY';
@@ -55,6 +55,7 @@ function backend(
     prog?: string;
     packageName?: string;
     missingInclude?: boolean;
+    replayTestInclude?: boolean;
     structure?: string;
     checkrun?: string;
     /** Called after every source GET, e.g. to simulate a concurrent writer. */
@@ -81,6 +82,14 @@ function backend(
       return respond(200, '<ioc:inactiveObjects xmlns:ioc="http://www.sap.com/adt/inactiveObjects"/>');
     if (method === 'GET' && url.pathname.endsWith('/objectstructure'))
       return respond(200, options.structure ?? classStructure);
+    if (method === 'GET' && options.replayTestInclude) {
+      if (url.pathname === classPath)
+        return respond(
+          200,
+          '<class:abapClass adtcore:name="ZDRY" adtcore:type="CLAS/OC"><adtcore:packageRef adtcore:name="$TMP"/><class:include class:includeType="testclasses"/><class:include class:includeType="main"/></class:abapClass>',
+        );
+      if (url.pathname.endsWith('/includes/testclasses') && !url.searchParams.has('version')) return respond(404);
+    }
     if (method === 'GET' && (url.pathname === classPath || url.pathname === progPath))
       return respond(
         200,
@@ -220,6 +229,104 @@ beforeEach(() => {
 });
 
 describe('SAPWrite dryRun on source edits', () => {
+  it('uses the same editable test include after a replayed 750 miss for read, preview and locked method edit', async () => {
+    const state = backend({ replayTestInclude: true });
+    const path = `${classPath}/includes/testclasses`;
+    const current = classSource.replaceAll('zdry', 'ltc_dry');
+    state.sources.set(path, current);
+    const read = await handleToolCall(createClient(), config, 'SAPRead', {
+      ...cls,
+      include: 'testclasses',
+      format: 'editable',
+    });
+    expect(read.isError, text(read)).toBeFalsy();
+    expect(JSON.parse(text(read))).toMatchObject({ source: current, sourceHash: sourceHash(current) });
+    const edit = {
+      ...cls,
+      action: 'edit_method',
+      method: 'ltc_dry~pub',
+      source: 'METHOD pub. DATA(value) = 2. ENDMETHOD.',
+      expectedSourceHash: sourceHash(current),
+    };
+    const preview = await call({ ...edit, dryRun: true });
+    expect(preview.isError, text(preview)).toBeFalsy();
+    expect(mutations(state)).toHaveLength(0);
+    const saved = await call({ ...edit, expectedResultHash: summaryOf(preview).resultHash });
+    expect(saved.isError, text(saved)).toBeFalsy();
+    expect(state.sources.get(path)).toContain('DATA(value) = 2.');
+    expect(
+      state.sends
+        .filter((s) => s.url.pathname === path && s.url.searchParams.get('version') === 'inactive')
+        .map((s) => s.locked),
+    ).toEqual([false, false, true]);
+  });
+
+  it('refuses a preview if the confirmed include also has a cached inactive miss', async () => {
+    const state = backend({ replayTestInclude: true });
+    const result = await call({ ...cls, action: 'update', include: 'testclasses', source: '* proposed', dryRun: true });
+    expect(result.isError).toBe(true);
+    expect(text(result)).toContain('Cannot verify the testclasses include');
+    expect(mutations(state)).toHaveLength(0);
+  });
+
+  // Only these handler paths run the pre-write check; every other preview states that it did not.
+  const checked = new Set(['edit_method', 'edit_unit', 'add_unit', 'edit_content', 'update']);
+  const all = (result: { content: Array<{ text: string }> }) => result.content.map((item) => item.text).join('\n');
+  const report = (uri: string, message = '') =>
+    `<chkrun:checkRunReports xmlns:chkrun="http://www.sap.com/adt/checkrun">
+      <chkrun:checkReport chkrun:reporter="abapCheckRun" chkrun:triggeringUri="${uri}" chkrun:status="processed">
+        <chkrun:checkMessageList>${message}</chkrun:checkMessageList>
+      </chkrun:checkReport>
+    </chkrun:checkRunReports>`;
+  it.each(actions)('$label states the outcome of checkBeforeWrite=true', async ({ label, args }) => {
+    backend({ checkrun: report(args.type === 'CLAS' ? classPath : progPath) });
+    const result = await call({ ...args, dryRun: true, checkBeforeWrite: true });
+    expect(result.isError, text(result)).toBeUndefined();
+    const notRun = all(result).split('Server syntax check not run (checkBeforeWrite=true)').length - 1;
+    if (checked.has(label)) {
+      expect(all(result)).toContain('Server syntax check passed (checkBeforeWrite=true)');
+      expect(notRun).toBe(0);
+    } else {
+      expect(all(result)).not.toContain('Server syntax check passed');
+      expect(notRun).toBe(1);
+    }
+  });
+
+  describe.each([
+    ['passed', ''],
+    ['errors', '<chkrun:checkMessage chkrun:type="E" chkrun:shortText="Unknown field"/>'],
+  ])('after a source save with syntax check %s', (outcome, message) => {
+    it.each(actions.filter(({ label }) => checked.has(label)))(
+      '$label reports exactly one outcome',
+      async ({ args }) => {
+        const state = backend({ checkrun: report(args.type === 'CLAS' ? classPath : progPath, message) });
+        const result = await call({ ...args, checkBeforeWrite: true });
+        expect(result.isError, text(result)).toBeUndefined();
+        expect(state.sends.filter((s) => s.method === 'PUT')).toHaveLength(1);
+        expect(all(result).match(/Server syntax check/g)).toHaveLength(1);
+        expect(all(result)).toContain(`Server syntax check ${outcome}`);
+      },
+    );
+  });
+
+  it('keeps the not-run notice inside the 64-KiB preview bound', async () => {
+    const args = actions.find((action) => action.label === 'update include=implementations')!.args;
+    const size = (result: { content: Array<{ text: string }> }) =>
+      result.content.reduce((n, item) => n + Buffer.byteLength(item.text), 0);
+    backend();
+    const base = size(await call({ ...args, dryRun: true }));
+    // Grow the one added diff line so the preview ends 20 bytes under the bound without the notice.
+    const source = `* ${'x'.repeat(64 * 1024 - base - 20)}${String(args.source)}`;
+    backend();
+    const fits = await call({ ...args, source, dryRun: true });
+    expect(fits.isError, text(fits)).toBeUndefined();
+    expect(size(fits)).toBeLessThanOrEqual(64 * 1024);
+    backend();
+    const withNotice = await call({ ...args, source, dryRun: true, checkBeforeWrite: true });
+    expect(withNotice.isError).toBe(true);
+    expect(text(withNotice)).toContain('exceed the 64-KiB response limit');
+  });
+
   it.each(actions)('$label previews without lock, write or activation', async ({ args, url, current }) => {
     const state = backend();
     const result = await call({ ...args, dryRun: true });
@@ -562,8 +669,19 @@ describe('SAPWrite dryRun on source edits', () => {
       'w'.repeat(64 * 1024) +
       '"/>' +
       '</chkrun:checkMessageList></chkrun:checkReport></chkrun:checkRunReports>';
+    const args = { ...prog, action: 'update', dryRun: true, source: '* example' };
     backend({ checkrun });
-    const result = await call({ ...actions[7]!.args, dryRun: true, checkBeforeWrite: true });
+    const short = await call({ ...args, checkBeforeWrite: true });
+    expect(short.isError).toBeUndefined();
+    expect(text(short)).toContain(`${'w'.repeat(400)}…`);
+    // The diagnostic is bounded, but it still counts against a near-full preview.
+    backend();
+    const base = Buffer.byteLength(text(await call(args)));
+    const source = `* example${'x'.repeat(64 * 1024 - base - 100)}`;
+    backend();
+    expect((await call({ ...args, source })).isError).toBeUndefined();
+    backend({ checkrun });
+    const result = await call({ ...args, source, checkBeforeWrite: true });
     expect(result.isError, text(result).slice(0, 100)).toBe(true);
     expect(text(result)).toContain('64-KiB response limit');
     expect(text(result)).not.toContain('resultHash');
@@ -616,5 +734,90 @@ describe('SAPWrite dryRun on source edits', () => {
 
   it('keeps an item-level dryRun="false" a real batch_create', async () => {
     expect(text(await batch('false'))).not.toContain('batch_create has no dryRun preview');
+  });
+});
+
+describe('SAP_BASIS 758 global method scanner', () => {
+  const shared = classSource.replace(
+    /METHOD pub\.[\s\S]*?ENDCLASS\./,
+    'METHOD pub. ENDMETHOD. METHOD priv. ENDMETHOD.\nENDCLASS.',
+  );
+  const entry = { ...cls, package: '$TMP', source: shared };
+  const problem = /758.*line 8.*METHOD/;
+
+  it.each([
+    { action: 'create', ...entry },
+    { action: 'batch_create', objects: [{ ...prog, package: '$TMP', source: progSource }, entry] },
+    { action: 'update', ...cls, source: shared },
+    {
+      action: 'update',
+      ...cls,
+      dryRun: true,
+      source: shared.replace('METHOD priv. ENDMETHOD.', 'METHOD priv.  \n  ENDMETHOD.').replaceAll('\n', '\r\n'),
+    },
+  ])('refuses $action before any mutation, including earlier batch entries', async (args) => {
+    const state = backend();
+    const result = await call(args);
+    expect(result.isError).toBe(true);
+    expect(text(result)).toMatch(problem);
+    expect(mutations(state)).toEqual([]);
+  });
+
+  it.each([true, false])('checks the complete class after surgery (dryRun=%s)', async (dryRun) => {
+    const state = backend({ classMain: shared });
+    const result = await call({
+      ...cls,
+      action: 'edit_method_signature',
+      method: 'pub',
+      source: 'METHODS pub IMPORTING input TYPE i.',
+      dryRun,
+    });
+    expect(result.isError).toBe(true);
+    expect(text(result)).toMatch(problem);
+    expect(state.sends.some((s) => s.method === 'PUT')).toBe(false);
+    expect(state.locked).toBe(false);
+  });
+
+  it('uses the probed release over configuration for a namespaced class', async () => {
+    setCachedFeatures({ abapRelease: '7.58' });
+    const result = await handleToolCall(createClient(), { ...config, abapRelease: '816' }, 'SAPWrite', {
+      ...entry,
+      action: 'create',
+      name: '/NS/CL_X',
+      source: shared.replaceAll('zdry', '/ns/cl_x').replace('ENDMETHOD. METHOD', 'ENDMETHOD.METHOD'),
+    });
+    expect(text(result)).toMatch(problem);
+    expect(mockFetch).not.toHaveBeenCalled();
+  });
+
+  it.each(['750', '757', '816', undefined])('leaves release %s unchanged', async (abapRelease) => {
+    const state = backend();
+    const result = await handleToolCall(createClient(), { ...config, abapRelease }, 'SAPWrite', {
+      ...cls,
+      action: 'update',
+      source: shared,
+      lintBeforeWrite: false,
+    });
+    expect(result.isError, text(result)).toBeFalsy();
+    expect(state.sources.get(`${classPath}/source/main`)).toBe(shared);
+  });
+
+  it.each([
+    classSource.replace('ENDMETHOD.\n  METHOD priv.', 'ENDMETHOD. METHOD priv.'),
+    shared.replace('ENDMETHOD. METHOD', 'ENDMETHOD.\n  METHOD'),
+    classSource.replace("'pub'", "'ENDMETHOD. METHOD fake.'"),
+    classSource.replace('METHOD pub.', 'METHOD pub. " ENDMETHOD. METHOD fake.'),
+  ])('accepts distinct method starts and ignores literals and comments %#', async (source) => {
+    backend();
+    const result = await call({ ...cls, action: 'update', source, dryRun: true });
+    expect(result.isError, text(result)).toBeFalsy();
+  });
+
+  it('leaves local method implementations in an include intact', async () => {
+    const state = backend();
+    const source = shared.replaceAll('zdry', 'lcl_demo');
+    const result = await call({ ...cls, action: 'update', include: 'implementations', source });
+    expect(result.isError, text(result)).toBeFalsy();
+    expect(state.sources.get(`${classPath}/includes/implementations`)).toBe(source);
   });
 });
